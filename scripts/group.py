@@ -21,9 +21,10 @@ from media import (attachment, check_links, clean_filename, enrich, extension,
 
 MAX_BOTS = 5
 TTL = 180
-VERSION = '2.4.0'
+VERSION = '2.5.0'
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 CST = dt.timezone(dt.timedelta(hours=8))
+ALBUM_TOTAL_LIMIT = 32 * 1024 * 1024
 CHAT_ACTIONS = frozenset({'typing', 'upload_photo', 'record_voice', 'choose_sticker'})
 SAVED_KINDS = frozenset({'photo', 'link', 'sticker', 'video', 'voice', 'audio', 'document', 'note'})
 REACTIONS = frozenset({
@@ -144,7 +145,7 @@ def search_history(root, cfg, now=None):
         raise Failure('invalid_config') from None
     if not 0 <= days <= 365:
         raise Failure('invalid_config')
-    if kind and kind not in ('photo', 'sticker', 'voice', 'audio', 'video', 'document', 'link'):
+    if kind and kind not in ('photo', 'sticker', 'voice', 'audio', 'video', 'document', 'link', 'poll', 'poll_answer', 'reaction'):
         raise Failure('invalid_config')
     records = load_history_records(root, days=0 if around_id is not None else days, now=now)
     deleted_ids = {r['id'] for r in records if r.get('deleted')}
@@ -203,7 +204,9 @@ def find_group_message(root, mid=None, self_only=False):
     hist = load_history_records(root, days=0)
     deleted = {r['id'] for r in hist if r.get('deleted')}
     recent = read(root).get('history', [])
-    pool = [r for r in hist if not r.get('deleted') and not r.get('edited')] + list(recent)
+    synth = ('poll_answer', 'reaction')
+    pool = ([r for r in hist if not r.get('deleted') and not r.get('edited') and r.get('kind') not in synth]
+            + [r for r in recent if r.get('kind') not in synth])
     if mid is None:
         if not self_only:
             raise Failure('message_not_found')
@@ -246,6 +249,8 @@ def edit_own_message(root, cfg):
     row = find_group_message(root, cfg.get('message_id'), self_only=True)
     if row.get('kind') == 'sticker':
         raise Failure('cannot_edit_sticker')
+    if row.get('kind') == 'poll':
+        raise Failure('cannot_edit_poll')
     is_media = row.get('kind') in ('photo', 'voice', 'audio', 'video', 'document')
     if not (0 if is_media else 1) <= len(text) <= (1024 if is_media else 4096):
         raise Failure('text_length')
@@ -288,6 +293,85 @@ def pin_group_message(root, cfg, unpin=False):
         'disable_notification': 'false' if notify else 'true',
     })
     return dict(status='pinned', message_id=row['id'])
+
+
+def stop_own_poll(root, cfg):
+    s = read(root)
+    if (root / 'paused').exists() or not s.get('chat'):
+        raise Failure('inactive')
+    mid = cfg.get('message_id')
+    if mid is None:
+        hist = load_history_records(root, days=0)
+        deleted = {r['id'] for r in hist if r.get('deleted')}
+        pool = [r for r in hist if not r.get('deleted') and not r.get('edited')] + list(s.get('history', []))
+        row = next((r for r in reversed(pool) if r.get('self') and r.get('kind') == 'poll' and r.get('id') not in deleted), None)
+        if row is None:
+            raise Failure('poll_not_found')
+    else:
+        row = find_group_message(root, mid, self_only=True)
+        if row.get('kind') != 'poll':
+            raise Failure('poll_not_found')
+    api = Telegram(s.get('connector'), s.get('bot'))
+    res = api('stopPoll', {'chat_id': s['chat'], 'message_id': row['id']})
+    opts = [{'text': o.get('text', ''), 'votes': int(o.get('voter_count', 0))}
+            for o in (res.get('options') or []) if isinstance(o, dict)]
+    return dict(status='stopped', message_id=row['id'], question=res.get('question', ''),
+                total_votes=int(res.get('total_voter_count', 0)), results=opts)
+
+
+def parse_album_specs(d):
+    keys = [k for k in ('album', 'photos', 'photo_urls', 'saved_ids') if d.get(k) is not None]
+    if not keys:
+        return None
+    if len(keys) > 1:
+        raise Failure('choose_one_upload')
+    k = keys[0]
+    raw = d[k]
+    if not isinstance(raw, list) or not 2 <= len(raw) <= 10:
+        raise Failure('album_invalid')
+    specs = []
+    for item in raw:
+        if k == 'photos':
+            if not isinstance(item, str) or not item.strip():
+                raise Failure('album_invalid')
+            specs.append(('out', item.strip()))
+        elif k == 'photo_urls':
+            if not isinstance(item, str) or not item.strip():
+                raise Failure('album_invalid')
+            specs.append(('url', item.strip()))
+        elif k == 'saved_ids':
+            if not isinstance(item, str) or not item.strip():
+                raise Failure('album_invalid')
+            specs.append(('saved', item.strip()))
+        else:
+            if isinstance(item, str) and item.strip():
+                specs.append(('out', item.strip()))
+            elif isinstance(item, dict):
+                sub = [(t, item[f]) for t, f in (('out', 'photo'), ('url', 'photo_url'), ('saved', 'saved_id')) if item.get(f)]
+                if len(sub) != 1 or not isinstance(sub[0][1], str) or not sub[0][1].strip():
+                    raise Failure('album_invalid')
+                specs.append((sub[0][0], sub[0][1].strip()))
+            else:
+                raise Failure('album_invalid')
+    return specs
+
+
+def parse_poll_spec(d):
+    p = d.get('poll')
+    if p is None:
+        return None
+    if not isinstance(p, dict):
+        raise Failure('poll_invalid')
+    q = p.get('question', '')
+    opts = p.get('options')
+    multi = p.get('multi', False)
+    anon = p.get('anonymous', False)
+    if (not isinstance(q, str) or not 1 <= len(q.strip()) <= 300
+            or not isinstance(opts, list) or not 2 <= len(opts) <= 10
+            or not all(isinstance(o, str) and 1 <= len(o.strip()) <= 100 for o in opts)
+            or type(multi) is not bool or type(anon) is not bool):
+        raise Failure('poll_invalid')
+    return dict(question=q.strip(), options=[o.strip() for o in opts], multi=multi, anonymous=anon)
 
 
 def normalize_reaction(raw):
@@ -432,7 +516,8 @@ def row_for(msg, state):
         return
     text = msg.get('text') or msg.get('caption','')
     media = attachment(msg)
-    if not (text or media) or text.startswith('/muse_'):
+    poll = msg.get('poll')
+    if not (text or media or poll) or text.startswith('/muse_'):
         return
     ref = msg.get('reply_to_message') or {}
     username = state['username'].lower()
@@ -442,6 +527,14 @@ def row_for(msg, state):
     row = dict(id=msg['message_id'], date=msg['date'], sender_id=who['id'],
                name=who.get('first_name',''), username=who.get('username',''),
                bot=bool(who.get('is_bot')), direct=addressed, text=text)
+    if poll and isinstance(poll, dict):
+        q = str(poll.get('question') or '').strip()[:300]
+        opts = [str(o.get('text') or '').strip()[:100] for o in (poll.get('options') or [])
+                if isinstance(o, dict) and o.get('text')]
+        row['kind'] = 'poll'
+        row['poll'] = dict(id=str(poll.get('id') or '')[:128], question=q, options=opts,
+                           multi=bool(poll.get('allows_multiple_answers')))
+        row['text'] = ('[投票] ' + q + (' | 选项：' + ' / '.join(opts) if opts else ''))[:1000]
     if ref:
         row['reply_to'] = ref.get('message_id')
         row['quoted_text'] = (ref.get('text') or ref.get('caption',''))[:500]
@@ -576,7 +669,7 @@ class Group:
     def pull(self,seconds):
         s = self.s
         batch=self.api('getUpdates',dict(offset=s.get('offset',0),timeout=seconds,
-                                         limit=100,allowed_updates='["message"]'))
+                                         limit=100,allowed_updates='["message","poll_answer","message_reaction"]'))
         now = self.clock.time()
         self.expire()
         rows=[]
@@ -585,20 +678,62 @@ class Group:
             if uid < s.get('offset',0):
                 continue
             s['offset']=uid+1
-            m=event.get('message',{})
-            chat=m.get('chat',{})
-            if chat.get('type') not in ('group','supergroup') or m.get('date',0)<s['since']-10:
-                continue
-            if s.get('pair'):
-                if (now-s['since']<=600 and m.get('text','').strip().lower()==s['pair'].lower()
-                    and m.get('from',{}).get('is_bot') is False and not m.get('sender_chat')
-                    and not m.get('forward_origin')):
-                    s.update(chat=chat['id'])
-                    del s['pair']
-                continue
-            if chat.get('id')!=s.get('chat') or now-m['date']>TTL:
-                continue
-            row = row_for(m,s)
+            row=None
+            if 'message' in event:
+                m=event.get('message',{})
+                chat=m.get('chat',{})
+                if chat.get('type') not in ('group','supergroup') or m.get('date',0)<s['since']-10:
+                    continue
+                if s.get('pair'):
+                    if (now-s['since']<=600 and m.get('text','').strip().lower()==s['pair'].lower()
+                        and m.get('from',{}).get('is_bot') is False and not m.get('sender_chat')
+                        and not m.get('forward_origin')):
+                        s.update(chat=chat['id'])
+                        del s['pair']
+                    continue
+                if chat.get('id')!=s.get('chat') or now-m['date']>TTL:
+                    continue
+                row = row_for(m,s)
+            elif 'poll_answer' in event and not s.get('pair') and s.get('chat'):
+                pa=event.get('poll_answer') or {}
+                pid=str(pa.get('poll_id') or '')
+                meta=(s.get('polls') or {}).get(pid)
+                who=pa.get('user') or {}
+                if not meta or not who or who.get('is_bot') or who.get('id')==s.get('bot'):
+                    continue
+                opts=meta.get('options') or []
+                chosen=[opts[i] for i in (pa.get('option_ids') or []) if isinstance(i,int) and 0<=i<len(opts)]
+                q=meta.get('question','')
+                label='、'.join(chosen) if chosen else '（撤回了投票）'
+                row=dict(id=meta['message_id'],date=int(now),sender_id=who['id'],
+                         name=who.get('first_name',''),username=who.get('username',''),
+                         bot=False,direct=True,kind='poll_answer',poll_id=pid,chosen=chosen,
+                         text=('[投票结果] 投了：%s（%s）' % (label,q))[:1000])
+            elif 'message_reaction' in event and not s.get('pair') and s.get('chat'):
+                mr=event.get('message_reaction') or {}
+                chat=mr.get('chat') or {}
+                who=mr.get('user') or {}
+                mid=mr.get('message_id')
+                mdate=mr.get('date',0)
+                if (chat.get('id')!=s.get('chat') or now-mdate>TTL or not who
+                    or who.get('is_bot') or who.get('id')==s.get('bot') or mr.get('actor_chat')):
+                    continue
+                old_e={x.get('emoji') for x in (mr.get('old_reaction') or []) if isinstance(x,dict) and x.get('type')=='emoji'}
+                added=[x.get('emoji') for x in (mr.get('new_reaction') or [])
+                       if isinstance(x,dict) and x.get('type')=='emoji' and x.get('emoji') and x.get('emoji') not in old_e]
+                if not added:
+                    continue
+                own_row=next((r for r in reversed(s.get('history',[])) if r.get('id')==mid and r.get('self')),None)
+                if own_row is None:
+                    hist=load_history_records(self.root,days=7,now=now)
+                    own_row=next((r for r in reversed(hist) if r.get('id')==mid and r.get('self') and not r.get('deleted')),None)
+                if own_row is None:
+                    continue
+                row=dict(id=mid,date=mdate,sender_id=who['id'],
+                         name=who.get('first_name',''),username=who.get('username',''),
+                         bot=False,direct=False,kind='reaction',reaction_emojis=added,
+                         quoted_text=str(own_row.get('text',''))[:200],
+                         text=('[表情反应] 给你的消息点了 ' + ''.join(added))[:200])
             if not row:
                 continue
             if row['bot']:
@@ -773,7 +908,11 @@ class Group:
         photo_url=d.get('photo_url')
         voice_name=d.get('voice')
         sticker_id=d.get('sticker_id')
+        album_specs=parse_album_specs(d)
+        poll_spec=parse_poll_spec(d)
         is_photo=bool(photo or photo_url)
+        has_album=album_specs is not None
+        has_poll=poll_spec is not None
         tts=d.get('speak') is True
         has_texts=raw_texts is not None
         if has_texts:
@@ -782,22 +921,24 @@ class Group:
             bubbles=[x.strip() for x in raw_texts]
             if not all(1<=len(x)<=4096 for x in bubbles):
                 raise Failure('text_length')
-            if text or any((photo,photo_url,voice_name,tts,sticker_id)):
+            if text or any((photo,photo_url,voice_name,tts,sticker_id,has_album,has_poll)):
                 raise Failure('choose_one_upload')
             text=bubbles[0]
         else:
             bubbles=[]
-        if sum(map(bool,(photo,photo_url,voice_name,tts,sticker_id)))>1:
+        if sum(map(bool,(photo,photo_url,voice_name,tts,sticker_id,has_album,has_poll)))>1:
             raise Failure('choose_one_upload')
-        max_len=1024 if (voice_name or is_photo or tts) else 4096
-        min_len=0 if (is_photo or sticker_id) else 1
+        if has_poll and text:
+            raise Failure('choose_one_upload')
+        max_len=1024 if (voice_name or is_photo or tts or has_album) else 4096
+        min_len=0 if (is_photo or sticker_id or has_album or has_poll) else 1
         if not has_texts and not min_len<=len(text)<=max_len:
             raise Failure('text_length')
         sticker_payload=None
         sticker_rec=None
         if sticker_id is not None:
             sticker_rec,sticker_payload=load_sticker_payload(self.root,sticker_id)
-        save_meta=clean_note_tags(d) if (is_photo and d.get('save') is True) else None
+        save_meta=clean_note_tags(d) if ((is_photo or has_album) and d.get('save') is True) else None
         if s.get('verify_links',True) and not (d.get('confirm_links') is True or turn.get('link_warned')):
             urls=extract_urls('\n'.join(bubbles) if has_texts else text)
             if urls:
@@ -810,6 +951,34 @@ class Group:
         row_hint=reply_row if reply_row is not None else (s['history'][-1] if s['history'] and turn['ids'] else {})
         thread_hint=row_hint.get('thread')
         voice=self.upload(voice_name or photo,bool(photo))
+        album_items=None
+        if has_album:
+            has_alb_url=any(k=='url' for k,_ in album_specs)
+            if has_alb_url:
+                self.drain()
+                if not s.get('turn') or s['turn']['ticket']!=d['ticket']:
+                    return self.view('changed')
+                if typing_on:
+                    send_action(self.api,s['chat'],'upload_photo',thread_hint)
+            album_items=[]
+            total_sz=0
+            for kind_i,val_i in album_specs:
+                if kind_i=='out':
+                    ext_i,dat_i=self.upload(val_i,True)
+                elif kind_i=='url':
+                    ext_i,dat_i=fetch_photo(val_i)
+                else:
+                    srec=find_saved(self.root,val_i)
+                    if not srec or not srec.get('file'):
+                        raise Failure('saved_not_found')
+                    dat_i=read_saved_file(self.root,srec['file'],LIMIT)
+                    ext_i=extension(dat_i)
+                    if ext_i not in ('.jpg','.png','.webp'):
+                        raise Failure('photo_format')
+                total_sz+=len(dat_i)
+                if total_sz>ALBUM_TOTAL_LIMIT:
+                    raise Failure('album_too_large')
+                album_items.append((kind_i,val_i,ext_i,dat_i))
         if photo_url:
             self.drain()
             if not s.get('turn') or s['turn']['ticket']!=d['ticket']:
@@ -830,7 +999,7 @@ class Group:
         # Check for direct replies during long windows. Never start a new window for a revision.
         typed_once=False
         act_kind=('choose_sticker' if (sticker_payload is not None and not text)
-                  else 'upload_photo' if is_photo
+                  else 'upload_photo' if (is_photo or has_album)
                   else 'record_voice' if (voice or tts)
                   else 'typing')
         while due-self.clock.time()>1.1:
@@ -862,7 +1031,26 @@ class Group:
         if row.get('thread'):
             fields['message_thread_id']=row['thread']
         sticker_only=bool(sticker_payload is not None and not text)
-        if sticker_only:
+        if has_album:
+            method='sendMediaGroup'
+            media_list=[]
+            send_att=[]
+            for idx,(_,_,ext_i,dat_i) in enumerate(album_items):
+                aname='file'+str(idx)
+                entry={'type':'photo','media':'attach://'+aname}
+                if idx==0 and text:
+                    entry['caption']=text
+                media_list.append(entry)
+                send_att.append((aname,ext_i,dat_i))
+            fields['media']=json.dumps(media_list,ensure_ascii=False)
+        elif has_poll:
+            method='sendPoll'
+            send_att=None
+            fields['question']=poll_spec['question']
+            fields['options']=json.dumps([{'text':o} for o in poll_spec['options']],ensure_ascii=False)
+            fields['is_anonymous']='true' if poll_spec['anonymous'] else 'false'
+            fields['allows_multiple_answers']='true' if poll_spec['multi'] else 'false'
+        elif sticker_only:
             method='sendSticker'
             send_att=sticker_payload['upload']
             if sticker_payload['file_id']:
@@ -897,20 +1085,51 @@ class Group:
         s.pop('pending_send')
         s['last_send']=self.clock.time()
         s['bots']+=1
-        hist_text=text or ('[sticker]' if sticker_only else '[photo]')
-        self_row=dict(id=result['message_id'],date=int(self.clock.time()),
-                      text=hist_text,bot=True,self=True,sender_id=s['bot'],name=s['username'])
-        if sticker_only:
-            self_row['kind']='sticker'
-        elif is_photo:
-            self_row['kind']='photo'
-        elif voice:
-            self_row['kind']='voice'
+        if has_album:
+            mids=[m['message_id'] for m in result] if isinstance(result,list) else [result['message_id']]
+            mid0=mids[0]
+            hist_text=text or ('[album:%d]' % len(mids))
+            self_row=dict(id=mid0,date=int(self.clock.time()),text=hist_text,
+                          bot=True,self=True,sender_id=s['bot'],name=s['username'],kind='photo')
+        elif has_poll:
+            mid0=result['message_id']
+            pid=str((result.get('poll') or {}).get('id') or '')
+            if pid:
+                polls=s.get('polls') or {}
+                polls[pid]=dict(message_id=mid0,question=poll_spec['question'],
+                                options=poll_spec['options'],date=int(self.clock.time()))
+                if len(polls)>12:
+                    for old_k in sorted(polls,key=lambda k: polls[k].get('date',0))[:-12]:
+                        polls.pop(old_k,None)
+                s['polls']=polls
+            hist_text=('[投票] %s | 选项：%s' % (poll_spec['question'],' / '.join(poll_spec['options'])))[:1000]
+            self_row=dict(id=mid0,date=int(self.clock.time()),text=hist_text,
+                          bot=True,self=True,sender_id=s['bot'],name=s['username'],kind='poll')
+            if pid:
+                self_row['poll_id']=pid
+        else:
+            mid0=result['message_id']
+            hist_text=text or ('[sticker]' if sticker_only else '[photo]')
+            self_row=dict(id=mid0,date=int(self.clock.time()),
+                          text=hist_text,bot=True,self=True,sender_id=s['bot'],name=s['username'])
+            if sticker_only:
+                self_row['kind']='sticker'
+            elif is_photo:
+                self_row['kind']='photo'
+            elif voice:
+                self_row['kind']='voice'
         s['history']=(s['history']+[self_row])[-16:]
         append_history(self.root,[self_row])
         self.save()
-        out_res=dict(status='sent',message_id=result['message_id'],
-                     voice=bool(voice and not is_photo),photo=is_photo)
+        out_res=dict(status='sent',message_id=mid0,
+                     voice=bool(voice and not is_photo),photo=bool(is_photo or has_album))
+        if has_album:
+            out_res['album']=True
+            out_res['message_ids']=mids
+        if has_poll:
+            out_res['poll']=True
+            if self_row.get('poll_id'):
+                out_res['poll_id']=self_row['poll_id']
         if sticker_only:
             out_res['sticker']=True
             out_res['sticker_id']=sticker_rec['id']
@@ -993,6 +1212,22 @@ class Group:
             saved_rec=append_saved(self.root,'photo',note=note,tags=tags,file_path=saved_path,url=photo_url or '')
             out_res['saved']=saved_path
             out_res['saved_id']=saved_rec['id']
+        if has_album and album_items:
+            if save_meta is not None:
+                note,tags=save_meta
+                sids=[]
+                for kind_i,val_i,ext_i,dat_i in album_items:
+                    if kind_i=='saved':
+                        sids.append(val_i)
+                    else:
+                        sp=save_media_copy(self.root,ext_i,dat_i)
+                        sr=append_saved(self.root,'photo',note=note,tags=tags,file_path=sp,
+                                        url=(val_i if kind_i=='url' else ''))
+                        sids.append(sr['id'])
+                out_res['saved_ids']=sids
+            for kind_i,val_i,_,_ in album_items:
+                if kind_i=='out' and (val_i.startswith('share-') or d.get('cleanup') is True):
+                    (self.root/'out'/val_i).unlink(missing_ok=True)
         if photo and (photo.startswith('share-') or d.get('cleanup') is True):
             (self.root/'out'/photo).unlink(missing_ok=True)
         if voice_name and (voice_name.startswith('voice-') or d.get('cleanup') is True):
@@ -1273,7 +1508,8 @@ def save_item(root,cfg):
         row=next((r for r in reversed(s.get('history',[])) if r.get('id')==mid),None)
         if row is None:
             hist=load_history_records(root,days=0)
-            row=next((r for r in reversed(hist) if r.get('id')==mid and not r.get('deleted') and not r.get('edited')),None)
+            row=next((r for r in reversed(hist) if r.get('id')==mid and not r.get('deleted')
+                      and not r.get('edited') and r.get('kind') not in ('poll_answer','reaction')),None)
         if row is None:
             raise Failure('message_not_found')
         if row.get('kind')=='sticker':
@@ -1458,6 +1694,8 @@ def run(root,cmd,cfg):
         return pin_group_message(root,cfg,unpin=False)
     if cmd=='unpin':
         return pin_group_message(root,cfg,unpin=True)
+    if cmd=='stop-poll':
+        return stop_own_poll(root,cfg)
     if cmd=='stt-test':
         from speech import test_stt
         ap=cfg.get('path') if isinstance(cfg,dict) else None
@@ -1631,7 +1869,7 @@ if __name__=='__main__':
         if cmd in ('setup','reply','config','resolve','permissions','check','voice-config','voice-test',
                    'stt-config','stt-auto','stt-test','check-link','stage-photo','stage-voice',
                    'make-sticker','save-sticker','stickers','save-item','saved','search','typing',
-                   'delete','edit','pin','unpin'):
+                   'delete','edit','pin','unpin','stop-poll'):
             data=sys.stdin.buffer.read(65537) if not sys.stdin.isatty() else b''
             if len(data)>65536:
                 raise Failure('input_size')

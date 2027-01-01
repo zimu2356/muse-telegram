@@ -35,7 +35,7 @@ PROXY_RANGES = (
     ipaddress.ip_network('198.18.0.0/15'),  # RFC 2544 / transparent proxy Fake-IP
     ipaddress.ip_network('100.64.0.0/10'),  # RFC 6598 / CGNAT & cloud egress
 )
-USER_AGENT = 'Mozilla/5.0 (compatible; MuseTelegram/2.4.0)'
+USER_AGENT = 'Mozilla/5.0 (compatible; MuseTelegram/2.5.0)'
 CAPTION_COLORS = {
     'white': ('#FFFFFF', '#000000'),
     'yellow': ('#FFE600', '#000000'),

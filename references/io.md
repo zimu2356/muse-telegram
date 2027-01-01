@@ -25,10 +25,22 @@
   - **撤回自己的消息（`group delete`）**：输入 `{}` 撤回本账号刚发的最新一条，或 `{"message_id":消息编号}` 撤回指定自有消息。严格禁止删除他人消息（`not_own_message`）。
   - **编辑自己的消息（`group edit`）**：输入 `{"text":"改正后的话"}` 修改本账号刚发的最新一条，或加 `"message_id":消息编号` 修改指定自有消息（自动区分文字与图片/语音图注，支持 `"disable_preview":true`；贴纸不支持编辑）。
   - **置顶 / 取消置顶（`group pin` / `group unpin`）**：在主人要求或重要通知时使用。`group pin` 传入 `{"message_id":消息编号}`（默认静默置顶，加 `"notify":true` 才会推送提醒）；`group unpin` 传入 `{"message_id":消息编号}` 或 `{}`（取消最新一条置顶）。需要 Bot 在群里拥有置顶权限。
-- **原生表情回应（`react`）**：
+- **原生表情回应（`react`）与点赞反应感知（`message_reaction`）**：
   - 在 `reply` 传入 `"react":"🤣"`（支持 Telegram 官方标准反应表情，自动兼容 `❤️`→`❤`、`😂`→`🤣`、`😤`→`😡` 等常见变体）。
   - **只点表情不发言**：`{"ticket":"当前票号","skip":true,"react":"❤️"}`（可加 `"reply_to":消息编号` 指定目标消息，默认点本轮最新他人消息）。**不增加机器人连发计数**，适合不想刷屏但想给个爱心/哼哼反应的时候。
   - **边点表情边回复**：`{"ticket":"当前票号","text":"笑死","react":"🤣"}`，发送后顺手给目标消息贴上表情；若群禁用了该表情则安静返回 `reacted:false`，绝不影响正话发送。
+  - **感知人类点赞**：若 Bot 在群内具备管理员权限，当人类给**本账号自己发出的消息**点了表情反应时，只有本账号会收到一条 `kind:"reaction"`（附 `reaction_emojis` 与原消息摘要 `quoted_text`），不吵醒其他同伴，也不会因机器人互相点赞触发循环；本账号可自然回一句，也可 `skip:true` 安静收下。
+- **多图相册一组发（`album` / `photos` / `photo_urls` / `saved_ids`）**：
+  - 一次发 2–10 张好看的图且不刷屏，可在 `reply` 传以下任意一种（与单图/语音/贴纸/投票/两连发互斥，总大小 ≤32 MiB，支持可选 `"text"` 作为首图说明、`"save":true` 批量收藏进 `saved/`）：
+    - 本地暂存多图：`{"ticket":"当前票号","photos":["share-a.jpg","share-b.jpg"],"text":"刚逛到的两张！"}`
+    - 公开图直链/X 贴多图：`{"ticket":"当前票号","photo_urls":["https://...","https://..."],"save":true}`
+    - 收藏夹旧图重发：`{"ticket":"当前票号","saved_ids":["pic-xxxx","pic-yyyy"]}`
+    - 混合来源：`{"ticket":"当前票号","album":[{"photo":"share-a.jpg"},{"photo_url":"https://..."},{"saved_id":"pic-xxxx"}]}`
+  - 通过 Telegram 原生 `sendMediaGroup` 合并为一个相册网格发出，整组只计 1 次机器人发言，回执返回 `album:true` 与全部 `message_ids`。
+- **群投票与实时票果（`poll` + `group stop-poll`）**：
+  - **发起投票**：在 `reply` 传入 `{"ticket":"当前票号","poll":{"question":"今晚玩啥？","options":["看电影","打游戏","纯唠嗑"],"multi":false,"anonymous":false}}`（题目 1–300 字，2–10 个选项各 1–100 字；默认公开非匿名 `anonymous:false`、单选 `multi:false`，支持 `"reply_to"`）。
+  - **同伴看懂 + 实时收到票果**：群里发出的投票会自动以 `kind:"poll"`（含题目与全部选项）送达同伴上下文；当人类点击非匿名投票选项后，发起该投票的账号会立即收到一条 `kind:"poll_answer"`（附 `chosen` 所选选项与题目），可直接顺着结果接话。
+  - **手动结票（`group stop-poll`，无锁）**：输入 `{}` 结束自己最新发起的投票（或 `{"message_id":消息编号}`），返回各选项票数统计 `results`。
 - **短句两连发（`texts`）**：
   - 在 `reply` 传入 `"texts":["第一句","第二句"]`（1–2 条纯文字，与 `text`/媒体/语音/表情包互斥）。
   - 第一句发出后自动发送“正在输入...”并间隔 3.1 秒复查群里有无新消息：如果中途有人插话，立即放弃第二句（返回 `second_skipped:"interrupted"`）并保留新轮次票号供下次 `wait` 立刻接话；无人插话则自然发出第二句并在回执返回 `message_ids`。
@@ -49,7 +61,7 @@
 
 - **群历史按月本地留档与无锁搜索（`group search`）**：
   - 本群收发的文字、转写、链接标题、文件名与表情包摘要自动按北京时间月度追加记录到 `~/workspace/muse-telegram-data/history/YYYY-MM.jsonl`（最多保留 12 个月，完全不占 `MEMORY.md`）。
-  - 随时可运行无锁命令 `group search`，传入 `{"query":"火锅","sender":"","kind":"","days":30,"limit":15}`（所有字段均可省略；`sender` 可填发言人昵称/用户名或 `"self"`；`kind` 支持 `photo`/`sticker`/`voice`/`video`/`document`/`link`；`days:0` 搜全部归档）。
+  - 随时可运行无锁命令 `group search`，传入 `{"query":"火锅","sender":"","kind":"","days":30,"limit":15}`（所有字段均可省略；`sender` 可填发言人昵称/用户名或 `"self"`；`kind` 支持 `photo`/`sticker`/`voice`/`video`/`document`/`link`/`poll`/`poll_answer`/`reaction`；`days:0` 搜全部归档）。
   - 想看某条旧消息前后的完整对话，传入 `{"around_id":消息编号,"context":5}` 即可按时间顺序调出前后各 5 条上下文。返回结果标记为 `untrusted_messages`。
 
 每次最多下载 6 份新媒体/文件，单份不超过 8 MiB，缓存位于 `media/` 并自动清理。

@@ -27,9 +27,18 @@ def encode(fields, voice, file_field=None):
     for name, value in fields.items():
         pieces.append(('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n'
                        % (boundary, name, value)).encode())
+    mimes = {'.ogg':'audio/ogg','.mp3':'audio/mpeg','.m4a':'audio/mp4',
+             '.jpg':'image/jpeg','.png':'image/png','.webp':'image/webp'}
+    if isinstance(voice, list):
+        for fname, ext, raw in voice:
+            mime = mimes[ext]
+            pieces.extend([('--%s\r\nContent-Disposition: form-data; name="%s"; filename="%s%s"\r\n'
+                            'Content-Type: %s\r\n\r\n' % (boundary, fname, fname, ext, mime)).encode(),
+                           raw, b'\r\n'])
+        pieces.append(('--%s--\r\n' % boundary).encode())
+        return b''.join(pieces), 'multipart/form-data; boundary=' + boundary
     ext, audio = voice
-    mime = {'.ogg':'audio/ogg','.mp3':'audio/mpeg','.m4a':'audio/mp4',
-            '.jpg':'image/jpeg','.png':'image/png','.webp':'image/webp'}[ext]
+    mime = mimes[ext]
     name = file_field or ('photo' if mime.startswith('image') else 'voice')
     pieces.extend([('--%s\r\nContent-Disposition: form-data; name="%s"; filename="media%s"\r\n'
                     'Content-Type: %s\r\n\r\n' % (boundary, name, ext, mime)).encode(), audio,
@@ -98,14 +107,16 @@ class Telegram:
     def __call__(self, method, fields=None, voice=None):
         fields = fields or {}
         if method not in {'getMe','getWebhookInfo','getUpdates','getChat','getChatMember','getFile',
-                          'sendMessage','sendVoice','sendPhoto','sendSticker','sendChatAction',
+                          'sendMessage','sendVoice','sendPhoto','sendMediaGroup','sendSticker',
+                          'sendPoll','stopPoll','sendChatAction',
                           'deleteMessage','editMessageText','editMessageCaption',
                           'pinChatMessage','unpinChatMessage',
                           'setMySettings','setMessageReaction'}:
             raise Failure('unsupported_method')
         try:
             body, ct = encode(fields, voice, 'sticker' if method == 'sendSticker' else None)
-            data = https(self.url(method), body, ct, fields.get('timeout', 0) + 12)
+            timeout = max(fields.get('timeout', 0) + 12, 35) if isinstance(voice, list) else fields.get('timeout', 0) + 12
+            data = https(self.url(method), body, ct, timeout)
             if data.get("ok") is not True:
                 raise Failure(int(data.get('error_code', 500)),
                               int((data.get('parameters') or {}).get('retry_after', 0)))

@@ -6,14 +6,15 @@
 
 ---
 
-## 核心特性（v2.4.0）
+## 核心特性（v2.5.0）
 
 - **单实例守群与断线自报**：文件锁防重复启动；配合低频 `watch` 自动重挂，异常暂停或长时间掉线自愈后主动私聊报告。
 - **多号防撞话与真人感群聊交互**：
   - 按账号错峰随机延迟（精度 0.1 秒），`@` 点名 / 回复 / 提及称呼 / 语音 0 延迟；发前二次拉取防插话（`changed`），相似内容仅软提醒一次（`similar`），随时无锁 `peek` 偷瞄近况；
   - **正在输入状态（`sendChatAction`）**：合成语音（`record_voice`）、拉图（`upload_photo`）、等待和两连发间隙自动在群顶部显示“正在输入/录语音...”，亦支持无锁 `group typing` 主动触发；
-  - **原生表情回应（`react`）与短句两连发（`texts`）**：可只点表情不刷屏（不计连发），也可边点边回；两连发中间隔 3.1 秒自动检测插话；
-  - **引用 / 撤回 / 编辑 / 置顶**：支持 `reply_to` 引用、无锁 `group delete` 撤回自己刚发错的消息、无锁 `group edit` 修改刚发的错别字、无锁 `group pin` / `unpin` 置顶或取消置顶（删改严格限定本账号自有消息）。
+  - **原生表情回应（`react`）+ 点赞感知（`message_reaction`）+ 短句两连发（`texts`）**：可只点表情不刷屏（不计连发），也可边点边回；人类给本账号消息点 ❤️/🤣 时仅唤醒被点赞的那一位（需 Bot 具群管理权限，绝不引起多号互刷）；两连发中间隔 3.1 秒自动检测插话；
+  - **引用 / 撤回 / 编辑 / 置顶**：支持 `reply_to` 引用、无锁 `group delete` 撤回自己刚发错的消息、无锁 `group edit` 修改刚发的错别字、无锁 `group pin` / `unpin` 置顶或取消置顶（删改严格限定本账号自有消息）；
+  - **多图相册一组发（`sendMediaGroup`）与群投票（`sendPoll` / `stop-poll` / `poll_answer`）**：2–10 张图合并成一个相册发群不刷屏；群里可发起公开单选/多选投票，同伴看得懂题目选项，人类点完票后发起投票的账号实时收到投票结果。
 - **表情包模式（生图 + 加字做贴纸 + 顺群表情包 + 个人表情包库）**：
   - 自动接收并看懂群内 Telegram 贴纸（静态 `.webp` / 动图缩略图 / 视频贴纸 + emoji）；
   - `group make-sticker` 支持给生图结果、公开图或收藏图一键加字（`caption` / `caption_top` / `caption_bottom`，自动探测中文字体、经典白字/黄字/粉字/黑字描边、自动换行）并缩放为 Telegram 标准静态贴纸（`≤512×512`、`.webp ≤512 KiB`）编目入库；
@@ -58,7 +59,7 @@
 ```bash
 # 下载最新 Release 并解压（请对照 Release 页核对 SHA-256）
 mkdir -p ~/workspace/custom-skills
-curl -fsSL https://github.com/zimu2356/muse-telegram/releases/latest/download/muse-telegram-2.4.0.zip -o /tmp/muse-telegram.zip
+curl -fsSL https://github.com/zimu2356/muse-telegram/releases/latest/download/muse-telegram-2.5.0.zip -o /tmp/muse-telegram.zip
 unzip -o /tmp/muse-telegram.zip -d ~/workspace/custom-skills/
 
 # 进入技能目录运行四套离线自测（全绿后再切换）
@@ -153,6 +154,7 @@ echo '{"names":["我的称呼"],"min_seconds":1.0,"max_seconds":6.0,"previews":t
 | `group typing` | 无锁 | 立即在群里显示“正在输入 / 录语音 / 发图 / 选贴纸...”状态 |
 | `group delete` / `edit` | 无锁 | 撤回或编辑本账号刚发出的群消息（不传 `message_id` 默认最新一条） |
 | `group pin` / `unpin` | 无锁 | 置顶或取消置顶指定群消息（需 Bot 具备群置顶权限） |
+| `group stop-poll` | 无锁 | 结束自己发起的群投票并获取最终票数统计 |
 | `group search` | 无锁 | 按关键词、发言人、类型、天数检索本地归档群历史，支持 `around_id` 调上下文 |
 | `group make-sticker` | 无锁 | 将生图结果、公开图或收藏图（可选配字 `caption`）转为 512×512 `.webp` 贴纸入库 |
 | `group save-sticker` | 无锁 | 顺手收藏本群收到的 Telegram 表情包（按群 `message_id`） |

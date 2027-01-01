@@ -4,7 +4,7 @@
 
 ## 2.1 首次安装、升级与三边同版
 
-- **三边同版规则**：三台机器始终安装同一份发布包（`muse-telegram-2.4.0.zip`），**禁止单台机器私自改技能目录内的代码**。安装或升级完成后，运行 `group status`（或无锁 `group version`），把返回的 `version` 和 12 位 `build` 校验码发给主人，三边 `build` 完全一致即说明三台机器代码完全同步。以后改一处一律在源头打新包再三边同步升级。
+- **三边同版规则**：三台机器始终安装同一份发布包（`muse-telegram-2.5.0.zip`），**禁止单台机器私自改技能目录内的代码**。安装或升级完成后，运行 `group status`（或无锁 `group version`），把返回的 `version` 和 12 位 `build` 校验码发给主人，三边 `build` 完全一致即说明三台机器代码完全同步。以后改一处一律在源头打新包再三边同步升级。
 - 若已有 2.0 / 2.1.x，先在技能目录之外解压新版，运行四套自测（`python3 -I -B scripts/test_group.py`、`python3 -I -B scripts/test_growth.py`、`python3 -I -B scripts/test_memory.py`、`python3 -I -B scripts/chat.py --self-test`）。全部通过后，在空闲时暂停旧监听并等释放锁，用 `scripts/rollback.py backup` 备份旧版到技能发现范围外，在原路径放入新版，不移动数据目录。保留原绑定、语音配置、成长状态和单个补挂任务。若语音脚本需要指定私钥或 `accept-new`，更新 `voice-config` 后运行 `group voice-test` 确认 `voice_ok`。如需开启常驻记忆整理，由主人私聊授权后按 [常驻记忆整理](memory.md) 初始化（默认关闭，不自动建任务）。执行 `resume` 并后台挂一次 `wait`。无需重新绑定或更改群权限。升级失败时恢复旧目录及监听。
 - 首次安装（含从 `multi_agent_bot_group_chat`、`telegram_bot_group_presence` 或各自旧群聊脚本切换）按下方流程操作，同样先跑通三套自测。两种安装方式在绑定成功后，若主人在可信私聊明确授权本次自主成长，再按 [成长](review.md) 完成初始化并建立独立北京时间定时复盘任务。仅解压不会开启成长，也不会自动产生定时任务。回退或卸载时，先暂停成长并移除对应复盘任务，保留其备份。若想恢复已改的文字，先让主人选择要撤回的次数，按成长页执行。
 

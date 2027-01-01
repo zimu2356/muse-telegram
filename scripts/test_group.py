@@ -53,6 +53,9 @@ class MockBot:
              'date':int(self.c.time()),'text':text,'from':{'id':123,'is_bot':bot}}
         msg.update(extras)
         self.events.append({'message':msg,'update_id':self.uid})
+    def receive_event(self,key,payload):
+        self.uid+=1
+        self.events.append({key:payload,'update_id':self.uid})
     def download(self,fid,limit):
         self.files.append(fid)
         return {'pic':b'\xff\xd8\xff123','note':b'OggS456',
@@ -89,6 +92,20 @@ class MockBot:
         if method=='unpinChatMessage':
             self.unpinned.append(fields)
             return True
+        if method=='sendMediaGroup':
+            if self.fail: raise Failure(self.fail,6)
+            self.sent.append((method,fields,voice))
+            base=880+len(self.sent)*10
+            return [{'message_id':base+i} for i in range(len(voice or []))]
+        if method=='sendPoll':
+            if self.fail: raise Failure(self.fail,6)
+            self.sent.append((method,fields,voice))
+            mid=880+len(self.sent)
+            return {'message_id':mid,'poll':{'id':'poll_'+str(mid),'question':fields['question']}}
+        if method=='stopPoll':
+            self.sent.append((method,fields,voice))
+            return {'question':'今晚玩啥','total_voter_count':2,
+                    'options':[{'text':'看电影','voter_count':2},{'text':'打游戏','voter_count':0}]}
         if method in ('sendMessage','sendVoice','sendPhoto','sendSticker'):
             if self.fail: raise Failure(self.fail,6)
             self.sent.append((method,fields,voice))
@@ -483,7 +500,7 @@ class Cases(unittest.TestCase):
             self.assertEqual(pk['status'],'ok')
             self.assertEqual(pk['untrusted_messages'][-1]['text'],'姐姐刚说完的话')
             ver=run(self.root,'version',{})
-            self.assertEqual(ver['version'],'2.4.0')
+            self.assertEqual(ver['version'],'2.5.0')
             self.assertEqual(len(ver['build']),12)
         self.assertEqual(run(self.root,'status',{})['build'],ver['build'])
         # Manual pause -> watch stays quiet (inactive)
@@ -999,6 +1016,119 @@ class Cases(unittest.TestCase):
             self.assertEqual(wres['mode'],'whisper')
             self.assertEqual(wres['binary'],'whisper-cli')
             self.assertEqual(wres['test'],'stt_ok')
+
+    def test_send_media_group_album(self):
+        (self.root/'out'/'share-a.jpg').write_bytes(b'\xff\xd8\xffaaa')
+        sv=run(self.root,'save-item',{'path':str(self.root/'out'/'share-a.jpg')}) if False else None
+        tmp_img=Path(tempfile.gettempdir())/('muse_alb_'+str(os.getpid())+'.png')
+        tmp_img.write_bytes(b'\x89PNG\r\n\x1a\n12345')
+        self.addCleanup(lambda: tmp_img.unlink(missing_ok=True))
+        saved_pic=run(self.root,'save-item',{'path':str(tmp_img),'note':'库存图'})
+        pic_id=saved_pic['item']['id']
+        t=self.hear('发一组图')
+        with mock.patch('group.fetch_photo',return_value=('.webp',sample_webp(512,512))):
+            res=self.g.decide(dict(
+                ticket=t,text='刚挑的三张！',save=True,note='相册测试',tags=['图集'],
+                album=[{'photo':'share-a.jpg'},{'photo_url':'https://example.com/b.webp'},{'saved_id':pic_id}],
+            ))
+        self.assertEqual(res['status'],'sent')
+        self.assertTrue(res['album'])
+        self.assertEqual(len(res['message_ids']),3)
+        self.assertEqual(len(res['saved_ids']),3)
+        self.assertEqual(self.g.s['bots'],1)
+        self.assertFalse((self.root/'out'/'share-a.jpg').exists())
+        m,f,att=self.api.sent[-1]
+        self.assertEqual(m,'sendMediaGroup')
+        media_spec=json.loads(f['media'])
+        self.assertEqual(len(media_spec),3)
+        self.assertEqual(media_spec[0]['caption'],'刚挑的三张！')
+        self.assertNotIn('caption',media_spec[1])
+        body,ct=encode(f,att)
+        self.assertIn(b'name="file0"',body)
+        self.assertIn(b'name="file1"',body)
+        self.assertIn(b'name="file2"',body)
+        self.c.sleep(10)
+        t2=self.hear('校验失败')
+        with self.assertRaisesRegex(Failure,'album_invalid'):
+            self.g.decide(dict(ticket=t2,photos=['only_one.jpg']))
+        with self.assertRaisesRegex(Failure,'choose_one_upload'):
+            self.g.decide(dict(ticket=t2,photo='a.jpg',photos=['a.jpg','b.jpg']))
+
+    def test_group_poll_live_answers_and_stop(self):
+        # 1. Receive an incoming poll from another member
+        self.api.receive('',poll=dict(id='ext_p1',question='中午吃啥',
+                                      options=[dict(text='拉面'),dict(text='盖饭')],allows_multiple_answers=False))
+        v=self.g.wait(50)
+        row=v['untrusted_messages'][-1]
+        self.assertEqual(row['kind'],'poll')
+        self.assertIn('中午吃啥',row['text'])
+        self.assertEqual(row['poll']['options'],['拉面','盖饭'])
+        # 2. Bot creates a public poll
+        res=self.g.decide(dict(ticket=v['ticket'],poll=dict(question='今晚玩啥',options=['看电影','打游戏'])))
+        self.assertEqual(res['status'],'sent')
+        self.assertTrue(res['poll'])
+        pid=res['poll_id']
+        m,f,_=self.api.sent[-1]
+        self.assertEqual(m,'sendPoll')
+        self.assertEqual(f['is_anonymous'],'false')
+        self.assertEqual(json.loads(f['options']),[{'text':'看电影'},{'text':'打游戏'}])
+        # 3. Unknown poll & bot vote are ignored; human vote immediately wakes creator
+        self.api.receive_event('poll_answer',dict(poll_id='other_poll',user=dict(id=501,is_bot=False),option_ids=[0]))
+        self.api.receive_event('poll_answer',dict(poll_id=pid,user=dict(id=502,is_bot=True),option_ids=[0]))
+        self.assertEqual(self.g.wait(5)['status'],'idle')
+        self.api.receive_event('poll_answer',dict(poll_id=pid,user=dict(id=501,is_bot=False,first_name='主人'),option_ids=[0]))
+        v2=self.g.wait(5)
+        self.assertEqual(v2['status'],'message')
+        self.assertTrue(v2['direct'])
+        ans=v2['untrusted_messages'][-1]
+        self.assertEqual(ans['kind'],'poll_answer')
+        self.assertEqual(ans['chosen'],['看电影'])
+        self.assertEqual(self.g.s['bots'],0)
+        # 4. Cannot edit poll; lock-free stop-poll returns results
+        with exclusive(self.root), mock.patch('group.Telegram',return_value=self.api):
+            with self.assertRaisesRegex(Failure,'cannot_edit_poll'):
+                run(self.root,'edit',{'message_id':res['message_id'],'text':'改不了'})
+            st=run(self.root,'stop-poll',{})
+            self.assertEqual(st['status'],'stopped')
+            self.assertEqual(st['total_votes'],2)
+            self.assertEqual(st['results'][0]['text'],'看电影')
+
+    def test_incoming_human_reaction_sensing(self):
+        t=self.hear('发一张自拍')
+        r=self.answer(t,'给你看我的新裙子')
+        own_id=r['message_id']
+        # Reaction on someone else's message -> ignored
+        self.api.receive_event('message_reaction',dict(
+            chat=dict(id=-100,type='supergroup'),message_id=1,date=int(self.c.time()),
+            user=dict(id=501,is_bot=False,first_name='主人'),
+            old_reaction=[],new_reaction=[dict(type='emoji',emoji='❤')],
+        ))
+        # Bot reaction on own message -> ignored (no loop)
+        self.api.receive_event('message_reaction',dict(
+            chat=dict(id=-100,type='supergroup'),message_id=own_id,date=int(self.c.time()),
+            user=dict(id=502,is_bot=True,first_name='同伴'),
+            old_reaction=[],new_reaction=[dict(type='emoji',emoji='👍')],
+        ))
+        # Human removing reaction -> ignored
+        self.api.receive_event('message_reaction',dict(
+            chat=dict(id=-100,type='supergroup'),message_id=own_id,date=int(self.c.time()),
+            user=dict(id=501,is_bot=False,first_name='主人'),
+            old_reaction=[dict(type='emoji',emoji='❤')],new_reaction=[],
+        ))
+        self.assertEqual(self.g.wait(5)['status'],'idle')
+        # Human adds heart on this bot's own message -> wakes ONLY this bot!
+        self.api.receive_event('message_reaction',dict(
+            chat=dict(id=-100,type='supergroup'),message_id=own_id,date=int(self.c.time()),
+            user=dict(id=501,is_bot=False,first_name='主人'),
+            old_reaction=[],new_reaction=[dict(type='emoji',emoji='❤')],
+        ))
+        v=self.g.wait(5)
+        self.assertEqual(v['status'],'message')
+        row=v['untrusted_messages'][-1]
+        self.assertEqual(row['kind'],'reaction')
+        self.assertEqual(row['reaction_emojis'],['❤'])
+        self.assertIn('新裙子',row['quoted_text'])
+        self.assertEqual(self.g.s['bots'],0)
 
     def test_connector(self):
         module=mock.Mock()
