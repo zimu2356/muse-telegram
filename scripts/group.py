@@ -19,14 +19,17 @@ from media import attachment, check_links, clean_filename, enrich, extension, ex
 
 MAX_BOTS = 5
 TTL = 180
-VERSION = '2.1.2'
+VERSION = '2.1.3'
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 
 
 def build_hash():
     h = hashlib.sha256()
-    paths = sorted(p for p in SKILL_ROOT.rglob('*')
-                   if p.is_file() and '__pycache__' not in p.parts and p.suffix in ('.py', '.md', '.yaml'))
+    paths = sorted(
+        (p for p in SKILL_ROOT.rglob('*')
+         if p.is_file() and '__pycache__' not in p.parts and '.git' not in p.parts and p.suffix in ('.py', '.md', '.yaml')),
+        key=lambda p: p.relative_to(SKILL_ROOT).as_posix(),
+    )
     for p in paths:
         rel = p.relative_to(SKILL_ROOT).as_posix().encode('utf-8')
         data = p.read_bytes().replace(b'\r\n', b'\n')
@@ -683,7 +686,7 @@ def run(root,cmd,cfg):
             from speech import validate
             import shutil
             safe={k:cfg[k] for k in ('mode','who','port','target_file','target_key','identity_file','identity_key',
-                  'temperature','endpoint','ssh_alias','who_field','text_field') if k in cfg}
+                  'ssh_user','host_key_checking','temperature','endpoint','ssh_alias','who_field','text_field') if k in cfg}
             if len(cfg)!=len(safe):
                 raise Failure('unknown_voice_option')
             if not shutil.which('curl' if cfg.get('mode')=='local' else 'ssh') or not shutil.which('ffmpeg'):
@@ -706,7 +709,7 @@ def run(root,cmd,cfg):
                 return dict(status='stt_cleared')
             safe={k:cfg[k] for k in ('mode','endpoint','format','file_field','text_field','model',
                   'language','binary','model_file','port','target_file','target_key','identity_file','identity_key',
-                  'ssh_alias') if k in cfg}
+                  'ssh_user','host_key_checking','ssh_alias') if k in cfg}
             if len(cfg)!=len(safe):
                 raise Failure('unknown_stt_option')
             tool=(safe.get('binary','whisper-cli') if safe.get('mode')=='whisper'

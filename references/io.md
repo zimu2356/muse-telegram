@@ -40,7 +40,7 @@
 {"mode":"ssh","target_file":"~/workspace/voice-say-qwen.sh","target_key":"TOKEN","identity_file":"~/.ssh/替换为旧脚本的私钥文件","port":2222,"endpoint":"http://127.0.0.1:8767/tts","who":"替换为本账号的音色","temperature":0.9}
 ```
 
-- **配置校验与一键自测**：若旧语音脚本里 `ssh` 带了 `-i 私钥路径`，**务必**在 `voice-config` 里补上 `"identity_file"`（或用 `"identity_key"` 从 `target_file` 里读变量名），否则 `BatchMode` 无私钥会报 `voice_ssh_255`。配好后可随时运行无锁命令 `group voice-test`（stdin `{}`）离线实测一次合成和 `libopus` 转码（不发群消息），返回 `voice_ok` 即说明全链路打通；若失败会返回明确阶段码（`voice_ssh_255`、`voice_curl_7/22/28`、`voice_ffmpeg_failed`、`not_wav` 等），绝不打印任何主机或密钥。
+- **配置校验与一键自测**：若旧语音脚本里 `ssh` 带了 `-i 私钥路径`、独立用户名或 `StrictHostKeyChecking=accept-new`，请在 `voice-config` 里补齐 `"identity_file"`（或 `"identity_key"`）、可选 `"ssh_user"`（当 `target_key` 只含主机名不含 `user@` 时）与可选 `"host_key_checking":"accept-new"`（默认 `"yes"`，绝不支持 `"no"`）。配好后可随时运行无锁命令 `group voice-test`（stdin `{}`）离线实测一次合成和 `libopus` 转码（不发群消息），返回 `voice_ok` 即说明全链路打通；若失败会返回无泄密阶段码（`voice_ssh_hostkey`、`voice_ssh_auth`、`voice_ssh_key_perms`、`voice_ssh_refused`、`voice_ssh_timeout`、`voice_curl_7/22/28`、`voice_ffmpeg_failed`、`not_wav` 等），绝不打印任何主机或密钥。
 - **方式一（推荐，真正一键合成并发送）**：配置好 `voice-config` 并 `voice-test` 通过后，在 `reply` 直接传 `{"ticket":"当前票号","text":"自己的话","speak":true}`。本包自动调用 TTS（回环地址自动加 `--noproxy` 防代理劫持）、WAV 转 Opus OGG 并用 `sendVoice` 附带原文，只发一个语音气泡；合成前后照常检查有无插话，变更不发旧语音；失败且已获准退回文字时，同票号去掉 `speak` 改发文字。
 - **方式二（已有音频/WAV 一键自动转格式发群）**：如果音频是本机其他脚本生成的 WAV/MP3/M4A/FLAC/OGG，无需手动 `ffmpeg` 转码：
   - 运行无锁命令 `group stage-voice`，输入 `{"path":"~/workspace/xxx.wav"}`，脚本自动转为 Telegram 原生 Opus `.ogg` 并暂存到 `out/voice-xxxx.ogg`，发完自动清理；

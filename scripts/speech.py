@@ -64,11 +64,39 @@ def check_endpoint(url, err='voice_endpoint'):
 
 def check_ssh(cfg, err='voice_config'):
     target = destination(cfg)
+    if cfg.get('ssh_user'):
+        user = cfg['ssh_user']
+        if not isinstance(user, str) or not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}', user):
+            raise Failure(err)
+        if '@' not in target:
+            target = user + '@' + target
+    hkc = cfg.get('host_key_checking', 'yes')
+    if hkc not in ('yes', 'accept-new'):
+        raise Failure(err)
     if (not re.fullmatch(r'(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9][a-zA-Z0-9_.-]*', target)
             or ('port' in cfg and (type(cfg['port']) is not int or not 1 <= cfg['port'] <= 65535))):
         raise Failure(err)
     resolve_identity(cfg)
     return target
+
+
+def classify_ssh_255(stderr_bytes):
+    msg = (stderr_bytes or b'')[:1024].decode('utf-8', 'ignore').lower()
+    if 'host key verification failed' in msg or 'remote host identification has changed' in msg or 'known_hosts' in msg:
+        return 'voice_ssh_hostkey'
+    if 'bad permissions' in msg or 'unprotected private key' in msg:
+        return 'voice_ssh_key_perms'
+    if 'permission denied' in msg or 'publickey' in msg or 'authentication failed' in msg:
+        return 'voice_ssh_auth'
+    if 'connection refused' in msg:
+        return 'voice_ssh_refused'
+    if 'timed out' in msg:
+        return 'voice_ssh_timeout'
+    if 'could not resolve' in msg or 'name or service not known' in msg:
+        return 'voice_ssh_dns'
+    if 'no route to host' in msg or 'network is unreachable' in msg:
+        return 'voice_ssh_network'
+    return 'voice_ssh_255'
 
 
 def run_curl(cfg, payload, content_type, max_bytes=16777216, timeout=32):
@@ -88,7 +116,8 @@ def run_curl(cfg, payload, content_type, max_bytes=16777216, timeout=32):
             raise Failure('voice_curl_' + str(ex.returncode)) from None
     target = check_ssh(cfg)
     ident = resolve_identity(cfg)
-    opts = ['ssh', '-T', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=6',
+    hkc = cfg.get('host_key_checking', 'yes')
+    opts = ['ssh', '-T', '-o', 'StrictHostKeyChecking=' + hkc, '-o', 'ConnectTimeout=10',
             '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes']
     if 'port' in cfg:
         opts += ['-p', str(int(cfg['port']))]
@@ -96,12 +125,12 @@ def run_curl(cfg, payload, content_type, max_bytes=16777216, timeout=32):
         opts += ['-i', str(ident)]
     opts += ['-o', 'BatchMode=yes', target, shlex.join(curl)]
     try:
-        return subprocess.run(opts, input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        return subprocess.run(opts, input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               timeout=timeout + 5, check=True).stdout
     except subprocess.TimeoutExpired:
         raise Failure('voice_timeout') from None
     except subprocess.CalledProcessError as ex:
-        code = 'voice_ssh_255' if ex.returncode == 255 else ('voice_curl_' + str(ex.returncode))
+        code = classify_ssh_255(ex.stderr) if ex.returncode == 255 else ('voice_curl_' + str(ex.returncode))
         raise Failure(code) from None
 
 

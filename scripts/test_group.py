@@ -447,7 +447,7 @@ class Cases(unittest.TestCase):
             self.assertEqual(pk['status'],'ok')
             self.assertEqual(pk['untrusted_messages'][-1]['text'],'姐姐刚说完的话')
             ver=run(self.root,'version',{})
-            self.assertEqual(ver['version'],'2.1.2')
+            self.assertEqual(ver['version'],'2.1.3')
             self.assertEqual(len(ver['build']),12)
         self.assertEqual(run(self.root,'status',{})['build'],ver['build'])
         # Manual pause -> watch stays quiet (inactive)
@@ -593,9 +593,20 @@ class Cases(unittest.TestCase):
             self.assertIn(str(keyfile),ssh_cmd)
             self.assertIn('--noproxy',ssh_cmd[-1])
         with mock.patch('speech.shutil.which',return_value='ffmpeg'), \
-             mock.patch('speech.subprocess.run',side_effect=subprocess.CalledProcessError(255,['ssh'])):
-            with self.assertRaisesRegex(Failure,'voice_ssh_255'):
+             mock.patch('speech.subprocess.run',side_effect=subprocess.CalledProcessError(255,['ssh'],stderr=b'Host key verification failed.')):
+            with self.assertRaisesRegex(Failure,'voice_ssh_hostkey'):
                 run(self.root,'voice-test',{})
+        with mock.patch('speech.shutil.which',return_value='ffmpeg'), \
+             mock.patch('speech.subprocess.run',side_effect=subprocess.CalledProcessError(255,['ssh'],stderr=b'Permission denied (publickey).')):
+            with self.assertRaisesRegex(Failure,'voice_ssh_auth'):
+                run(self.root,'voice-test',{})
+        # ssh_user and host_key_checking='accept-new' accepted; 'no' rejected
+        vcfg2=dict(mode='ssh',ssh_alias='voice.example',ssh_user='ubuntu',host_key_checking='accept-new',
+                   port=2222,endpoint='http://127.0.0.1:8767/tts',who='voice-b')
+        with mock.patch('shutil.which',return_value='mock'):
+            self.assertEqual(run(self.root,'voice-config',vcfg2)['status'],'voice_configured')
+            with self.assertRaisesRegex(Failure,'voice_config'):
+                run(self.root,'voice-config',dict(vcfg2,host_key_checking='no'))
 
     def test_connector(self):
         module=mock.Mock()
