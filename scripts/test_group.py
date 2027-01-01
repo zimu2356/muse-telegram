@@ -132,10 +132,10 @@ class Cases(unittest.TestCase):
 
     def test_normal_and_restart(self):
         t=self.hear()
-        self.c.sleep(4)
+        self.c.sleep(2)
         self.g=Group(self.root,self.api,self.c)
         self.assertEqual(self.answer(t)['status'],'sent')
-        self.assertEqual(self.c.t,100007)
+        self.assertEqual(self.c.t,100004)
         self.assertEqual(self.answer(t)['status'],'stale')
         self.assertEqual(self.g.wait(5)['status'],'idle')
         self.assertEqual(len(self.api.sent),1)
@@ -203,7 +203,7 @@ class Cases(unittest.TestCase):
         with self.assertRaisesRegex(Failure,'429'): self.answer(t)
         self.api.fail=None
         self.answer(t)
-        self.assertEqual(self.c.t,100013)
+        self.assertEqual(self.c.t,100010)
 
     def test_hint_only(self):
         t=self.hear('我还是喜欢这个蓝色蝴蝶结')
@@ -328,6 +328,7 @@ class Cases(unittest.TestCase):
         self.assertEqual(self.c.t,100000)
 
     def test_zero_delay(self):
+        self.assertEqual(run(self.root,'status',{})['delay'],[0,4])
         self.g.configure({'max_seconds':0,'min_seconds':0})
         self.answer(self.hear())
         self.assertEqual(self.c.t,100000)
@@ -500,7 +501,7 @@ class Cases(unittest.TestCase):
             self.assertEqual(pk['status'],'ok')
             self.assertEqual(pk['untrusted_messages'][-1]['text'],'姐姐刚说完的话')
             ver=run(self.root,'version',{})
-            self.assertEqual(ver['version'],'2.5.1')
+            self.assertEqual(ver['version'],'2.5.2')
             self.assertEqual(len(ver['build']),12)
         self.assertEqual(run(self.root,'status',{})['build'],ver['build'])
         # Manual pause -> watch stays quiet (inactive)
@@ -704,7 +705,7 @@ class Cases(unittest.TestCase):
         self.assertEqual(len(self.api.sent),2)
         self.assertEqual(self.api.sent[0][1]['text'],'哈哈哈哈笑死')
         self.assertEqual(self.api.sent[1][1]['text'],'我也存一张')
-        self.assertGreaterEqual(self.c.t-t_start,10.1)
+        self.assertGreaterEqual(self.c.t-t_start,7.1)
         self.assertEqual(self.g.s['bots'],2)
         # Interrupt during the 3.1s gap cancels bubble 2 and leaves new turn ready
         self.c.sleep(10)

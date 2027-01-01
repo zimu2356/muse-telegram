@@ -6,7 +6,7 @@
 
 ---
 
-## 核心特性（v2.5.1）
+## 核心特性（v2.5.2）
 
 - **单实例守群与断线自报**：文件锁防重复启动；配合低频 `watch` 自动重挂，异常暂停或长时间掉线自愈后主动私聊报告。
 - **多号防撞话与真人感群聊交互**：
@@ -59,7 +59,7 @@
 ```bash
 # 下载最新 Release 并解压（请对照 Release 页核对 SHA-256）
 mkdir -p ~/workspace/custom-skills
-curl -fsSL https://github.com/zimu2356/muse-telegram/releases/latest/download/muse-telegram-2.5.1.zip -o /tmp/muse-telegram.zip
+curl -fsSL https://github.com/zimu2356/muse-telegram/releases/latest/download/muse-telegram-2.5.2.zip -o /tmp/muse-telegram.zip
 unzip -o /tmp/muse-telegram.zip -d ~/workspace/custom-skills/
 
 # 进入技能目录运行四套离线自测（全绿后再切换）
@@ -103,14 +103,11 @@ echo '{"connector":"custom.telegram-bot1"}' | python3 -B scripts/group.py check
 
 #### 3. 配置延迟防撞、链接简介与核验
 ```bash
-echo '{"names":["我的称呼"],"min_seconds":1.0,"max_seconds":6.0,"previews":true,"verify_links":true}' | python3 -B scripts/group.py config
+echo '{"names":["我的称呼"],"min_seconds":0.0,"max_seconds":4.0,"previews":true,"verify_links":true}' | python3 -B scripts/group.py config
 ```
-> **多号同群防撞建议**：不要让所有账号使用相同延迟区间，推荐按性格阶梯错开，例如：
-> - 活跃先开口号：`0.5` ~ `3.5` 秒
-> - 中间位账号：`3.0` ~ `7.0` 秒
-> - 沉稳压轴号：`6.0` ~ `11.0` 秒
+> **多号同群防撞建议**：默认即 **`0.0 ~ 4.0` 秒**（精确到 0.1 秒，共 41 个随机点位），叠加上模型自身的响应耗时刚刚好；多账号共用同一档宽随机区间，每一轮谁先开口完全随机不排队，又自带自然错峰和发前防插话拦截（`changed`）。
 >
-> 点名、`@`、回复本账号或发语音都会自动跳过随机等待（0 秒响应）。
+> 点名、`@`、回复本账号、收到投票结果或发语音都会自动跳过随机等待（0 秒响应）。
 
 #### 4. 启动守群监听与断线自动补挂
 - **主监听**：使用可唤醒当前 Muse 会话的后台方式启动**唯一一个** `wait`（超时上限建议 ≥50 分钟，无消息约 48 分钟返回 `idle` 后自动重挂）：

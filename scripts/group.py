@@ -21,7 +21,7 @@ from media import (attachment, check_links, clean_filename, enrich, extension,
 
 MAX_BOTS = 5
 TTL = 180
-VERSION = '2.5.1'
+VERSION = '2.5.2'
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 CST = dt.timezone(dt.timedelta(hours=8))
 ALBUM_TOTAL_LIMIT = 32 * 1024 * 1024
@@ -641,8 +641,8 @@ class Group:
 
     def configure(self,cfg):
         names = cfg.get('names',self.s.get('names',[]))
-        low = cfg.get('min_seconds',self.s.get('low',1))
-        high = cfg.get('max_seconds',self.s.get('high',7))
+        low = cfg.get('min_seconds',self.s.get('low',0))
+        high = cfg.get('max_seconds',self.s.get('high',4))
         previews = cfg.get('previews',self.s.get('previews',False))
         verify_links = cfg.get('verify_links',self.s.get('verify_links',True))
         typing = cfg.get('typing',self.s.get('typing',True))
@@ -1730,7 +1730,7 @@ def run(root,cmd,cfg):
                     offset=s.get('offset',0),out=str(root/'out'),saved=str(root/'saved'),
                     saved_count=len(saved_items),
                     sticker_count=sum(1 for x in saved_items if x.get('kind')=='sticker'),
-                    delay=[s.get('low',1),s.get('high',7)],
+                    delay=[s.get('low',0),s.get('high',4)],
                     previews=s.get('previews',False),verify_links=s.get('verify_links',True),
                     typing=s.get('typing',True),
                     owner_id=s.get('owner_id'),owner_only=s.get('owner_only',False),
