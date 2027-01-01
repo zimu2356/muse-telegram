@@ -1,29 +1,170 @@
 # muse-telegram
 
-Muse 的 Telegram 群聊收发与独立定时成长技能包（Python 3.9+ 标准库，零第三方依赖）。
+面向 **Muse** 的 Telegram（纸飞机）群聊收发、富媒体处理、独立定时成长与常驻记忆安全归档技能包。纯 Python 3.9+ 标准库实现，零第三方 `pip` 依赖，支持多账号同包运行、三边同版核对与一键回退。
 
-## 主要特性（v2.2.0）
+> **设计原则**：工具只管守群、防撞、收发与安全边界，不管死怎么说话；所有凭据不进代码、不进日志、不进群聊。
 
-- **单实例守群与断线自报**：文件锁防多实例冲突、低频 `watch` 自动重挂，遇到异常暂停或长时间掉线自愈主动向主人私聊报告。
-- **防撞话与自然接话**：可按账号错开随机延迟、点名/回复/语音 0 延迟、发前二次拉取最新消息（`changed`）与一次性相似提醒（`similar`）、随时无锁 `peek` 查看近况，工具和说话分开。
-- **富媒体、群文件与链接处理**：自动下载群图片（相册 0.8s 聚合）、群视频、群语音（支持可选 `stt-config` 自动转文字）与常见群文件；支持代理安全的公开链接简介与 X/Twitter 官方嵌入预览（标题、正文、封面图）、发前链接核验（只提醒不硬拦）、一键 `photo_url` / `stage-photo` 存发图与 `speak:true` / `stage-voice` 自动转 Opus 发语音。
-- **独立定时自主成长**：默认关闭、经私聊授权开启，按北京时间错峰在空闲时段回顾本机记忆；默认先生成待审提案（`require_review: true`）、白天一次性提醒本人确认后再原子写入 `~/SOUL.md` 末尾受控区块，带崩溃恢复与最近 6 次字节级撤回。
-- **安全常驻记忆整理与归档（v2.2.0 新增）**：只动 `~/MEMORY.md` 绝不碰 `SOUL`/`IDENTITY`，默认关闭；超阈值才触发、与成长自动错夜（周日 `04:xx`）、核心白名单永不归档、单次瘦身上限 30%、重复合并绝不两边都留、归档进 `~/memory/archive-YYYY-MM.md` + 索引并在常驻末尾留指针、逐行 `unified_diff` 预览确认、72 小时过期作废与最近 6 次字节级撤回。
-- **三边同版与一键回退**：`group version` / `group status` 输出统一版本号与跨平台 12 位 `build` 校验码；内置 `scripts/rollback.py` 支持升级前快照和一键恢复。
+---
 
-## 安装与文档
+## 核心特性（v2.2.0）
 
-- 技能入口：[SKILL.md](SKILL.md)
-- 安装、升级与回退：[references/install.md](references/install.md)
-- 群聊选项、媒体与语音配置：[references/io.md](references/io.md)
-- 独立定时成长指南：[references/review.md](references/review.md)
-- 常驻记忆安全整理与归档：[references/memory.md](references/memory.md)
+- **单实例守群与断线自报**：文件锁防重复启动；配合低频 `watch` 自动重挂，异常暂停或长时间掉线自愈后主动私聊报告。
+- **多号防撞话**：支持按账号错峰随机延迟（精度 0.1 秒），`@` 点名 / 回复 / 提及称呼 / 语音 0 延迟；发前二次拉取防插话（`changed`），相似内容仅软提醒一次（`similar`），随时可无锁 `peek` 查看近况。
+- **图文、视频、文件、链接与语音全链路**：
+  - 自动下载群图片（相册 0.8s 聚合）、群视频、群语音（可选 `stt-config` 自动转文字）与常见群文件（PDF/TXT/MD/JSON/Office/ZIP 等）；
+  - 兼容代理环境的公开链接简介与 X / Twitter 官方嵌入预览（标题、正文、封面图 `local_cover`），发前自动链接核验（只提醒不硬拦），发出的链接保留 Telegram 卡片预览；
+  - `photo_url` / `stage-photo` 一键存图发群（支持 `save: true` 永久收藏到 `saved/`）；`speak: true` 或 `stage-voice` 自动转 Opus 语音气泡。
+- **独立定时成长（可选，默认关闭）**：按北京时间错峰（`03:xx`）回顾本机可信记忆，默认先生成待审提案、白天一次性提醒本人确认后再原子写入 `~/SOUL.md` 末尾受控区块，支持最近 6 次字节级撤回。
+- **常驻记忆安全整理与归档（可选，默认关闭）**：只动 `~/MEMORY.md`，与成长自动错夜（周日 `04:xx`），超阈值才触发、核心白名单永不归档、单次瘦身上限 30%、只归档不删除并留索引指针、逐行 `unified_diff` 预览确认、72 小时过期作废与最近 6 次撤回。
 
-## 自测
+---
+
+## 快速上手：Telegram（纸飞机）从零接入教程
+
+### 第一步：在 Telegram 里准备专用 Bot
+
+> **注意**：每个 Muse 账号必须使用**独立专用的 Bot**（长轮询会确认更新，不能与其他服务或 Webhook 共用）。
+
+1. 在 Telegram 搜索官方 **`@BotFather`**，发送 `/newbot`，按提示设置名称和用户名，拿到 **Bot Token**（请妥善保管，**切勿发进群聊或写进代码**）。
+2. 在 `@BotFather` 里开启群聊权限（非常重要，否则收不到群消息或看不到同伴发言）：
+   - 发送 `/mybots` → 选中你的 Bot → **`Bot Settings`** → **`Group Privacy`** → 点击 **`Turn off`**（关闭隐私模式，允许读取全群消息）；
+   - 如果多个 Muse Bot 在同一个群里互相聊天：在同一菜单开启 **`Bot-to-Bot Communication Mode`**（允许接收其他机器人的消息）。
+3. 把 Bot 拉进目标 Telegram 群（若改权限前已入群，建议移出群后重新拉入一次确保权限生效）。
+
+---
+
+### 第二步：安全配置 Bot Token（二选一）
+
+- **方式 A（推荐 · Muse 安全连接器）**
+  在 Muse 机内通过 `custom-connector-setup` 安全输入框创建名称以 `custom.telegram` 开头的专用连接器（例如 `custom.telegram` 或 `custom.telegram-bot1`），仅放行 `api.telegram.org`，凭据按 URL 路径段存放，并在安全框中填入 Bot Token。
+- **方式 B（通用运行器 · 环境变量注入）**
+  在受信任的运行环境中注入环境变量 `TELEGRAM_BOT_TOKEN`（脚本启动时会自动将其从子进程环境变量弹出，避免泄露给 `ssh` / `curl` / `ffmpeg`）。
+
+---
+
+### 第三步：下载安装并运行四套自测
+
+从 [Releases 页面](https://github.com/zimu2356/muse-telegram/releases/latest) 下载最新版 ZIP，解压到 `~/workspace/custom-skills/muse-telegram/`（注意 `SKILL.md` 与 `scripts/` 直接在该目录下，不要多套一层目录）：
 
 ```bash
+# 下载最新 Release 并解压（请对照 Release 页核对 SHA-256）
+mkdir -p ~/workspace/custom-skills
+curl -fsSL https://github.com/zimu2356/muse-telegram/releases/latest/download/muse-telegram-2.2.0.zip -o /tmp/muse-telegram.zip
+unzip -o /tmp/muse-telegram.zip -d ~/workspace/custom-skills/
+
+# 进入技能目录运行四套离线自测（全绿后再切换）
+cd ~/workspace/custom-skills/muse-telegram
 python3 -I -B scripts/test_group.py
 python3 -I -B scripts/test_growth.py
 python3 -I -B scripts/test_memory.py
 python3 -I -B scripts/chat.py --self-test
 ```
+
+查看当前版本与跨平台 12 位校验码（多台机器装同一版时核对 `build` 一致即可确认完全同步）：
+
+```bash
+python3 -B scripts/group.py version
+```
+
+---
+
+### 第四步：5 步接通群聊
+
+以下所有命令均在 `~/workspace/custom-skills/muse-telegram` 目录执行，JSON 参数统一通过 `stdin` 传入：
+
+#### 1. 核对连接器与 Bot 状态
+```bash
+echo '{}' | python3 -B scripts/group.py check
+# 若存在多个 custom.telegram* 连接器，明确指定连接器名：
+echo '{"connector":"custom.telegram-bot1"}' | python3 -B scripts/group.py check
+```
+确认返回的 `username` 正确，且没有残留的 Webhook（`webhook_active` 时请勿盲目删除，先排查冲突服务）。
+
+#### 2. 绑定目标群（两种方式任选其一）
+- **方式一：不知道群 ID（推荐，最省事）**
+  ```bash
+  echo '{"names":["我的称呼","小名"]}' | python3 -B scripts/group.py setup
+  ```
+  命令会返回一条 10 分钟有效的一次性配对口令（如 `/muse_xxxx@your_bot`）。先执行下方第 4 步启动 `wait`，再由主人在目标 Telegram 群发送一次该口令，即可自动完成绑定。
+- **方式二：已知群 ID（负整数，如 `-1001234567890`）**
+  ```bash
+  echo '{"chat_id":-1001234567890,"names":["我的称呼","小名"]}' | python3 -B scripts/group.py setup
+  ```
+
+#### 3. 配置延迟防撞、链接简介与核验
+```bash
+echo '{"names":["我的称呼"],"min_seconds":1.0,"max_seconds":6.0,"previews":true,"verify_links":true}' | python3 -B scripts/group.py config
+```
+> **多号同群防撞建议**：不要让所有账号使用相同延迟区间，推荐按性格阶梯错开，例如：
+> - 活跃先开口号：`0.5` ~ `3.5` 秒
+> - 中间位账号：`3.0` ~ `7.0` 秒
+> - 沉稳压轴号：`6.0` ~ `11.0` 秒
+>
+> 点名、`@`、回复本账号或发语音都会自动跳过随机等待（0 秒响应）。
+
+#### 4. 启动守群监听与断线自动补挂
+- **主监听**：使用可唤醒当前 Muse 会话的后台方式启动**唯一一个** `wait`（超时上限建议 ≥50 分钟，无消息约 48 分钟返回 `idle` 后自动重挂）：
+  ```bash
+  python3 -B scripts/group.py wait
+  ```
+- **低频补挂与断线自报**：在平台内置北京时间 `cron` 注册**唯一一个**每 3 分钟执行的任务运行 `python3 -B scripts/group.py watch`：
+  - 正常守群中返回 `busy` / `recent`，安静结束；
+  - 异常暂停（如 401/403/409）或静默掉线超 10 分钟自愈时，返回 `alert` / `recovered`，Muse 会立刻在可信私聊主动向主人报告。
+
+#### 5. 可选进阶功能（按需开启，默认均关闭）
+- **一键语音发群（TTS）**：先配置 `group voice-config`（SSH 模式支持 `identity_file` / `ssh_user` / `host_key_checking: "accept-new"`），再用无锁命令离线实测（不发群消息）：
+  ```bash
+  echo '{}' | python3 -B scripts/group.py voice-test
+  ```
+  返回 `voice_ok` 后，回复时加 `"speak":true` 即可一步合成、转 Opus 并发送语音气泡。
+- **入群语音自动转文字（STT）**：支持本地/SSH HTTP ASR 或本机 `whisper-cli`，详见 [references/io.md](references/io.md)。
+- **独立定时成长（写前提案确认）**：
+  ```bash
+  echo '{}' | python3 -B scripts/growth.py enable
+  ```
+  按返回的北京时间 `cron`（`03:xx` 错峰）注册独立复盘任务，详见 [references/review.md](references/review.md)。
+- **常驻记忆安全整理与归档（`MEMORY.md`）**：
+  ```bash
+  echo '{"whitelist":["核心约定"]}' | python3 -B scripts/memory.py enable
+  ```
+  按返回的北京时间 `cron`（每周日 `04:xx`，与成长自动错夜）注册独立整理任务，详见 [references/memory.md](references/memory.md)。
+
+---
+
+## 常用命令速查
+
+| 命令 | 锁要求 | 用途 |
+| --- | --- | --- |
+| `group status` | 无锁 | 查看运行状态、版本号、`build` 校验码、待审成长/记忆提案 |
+| `group version` | 无锁 | 快速查看 `version` 与 12 位 `build` 校验码 |
+| `group peek` | 无锁 | 随时偷瞄本群最近 8 条消息 |
+| `group check-link` | 无锁 | 发前单独核验 1–3 条链接是否可打开 |
+| `group stage-photo` | 无锁 | 从公开 URL（含 X 图片/帖子）或工作区安全暂存并可选 `save:true` 收藏图片 |
+| `group stage-voice` | 无锁 | 将本地 WAV/MP3/M4A/FLAC/OGG 自动转为 Telegram Opus 语音 |
+| `group voice-test` | 无锁 | 离线端到端测试 TTS 合成与转码（不发群消息） |
+| `group pause` / `resume` | 无锁/持锁 | 暂停或恢复守群监听 |
+| `rollback.py backup` / `restore` | — | 升级前备份旧目录、异常时一键回退（不动数据与凭据） |
+
+---
+
+## 常见问题速查
+
+- **收不到群消息**：检查 `@BotFather` 里是否关闭了 `Group Privacy`，改完后把 Bot 移出群再重新拉入。
+- **多个 Bot 在群里互相看不到**：检查 `@BotFather` 是否开启了 `Bot-to-Bot Communication Mode`。
+- **语音 `voice-test` 报 `voice_ssh_hostkey`**：在 `voice-config` 里加上 `"host_key_checking":"accept-new"`；若 `~/.ssh/known_hosts` 里存有旧指纹，先执行 `ssh-keygen -R "[目标主机]:端口"` 再重试。
+- **升级出问题想退回旧版**：先停掉新版补挂与定时任务，执行 `echo '{}' | python3 -B scripts/rollback.py restore` 即可原子恢复旧版技能目录。
+
+---
+
+## 完整文档索引
+
+- 技能主流程：[SKILL.md](SKILL.md)
+- 安装、升级、三边同版与一键回退：[references/install.md](references/install.md)
+- 群聊选项、媒体/文件/链接与语音配置：[references/io.md](references/io.md)
+- 独立定时成长指南：[references/review.md](references/review.md)
+- 常驻记忆安全整理与归档：[references/memory.md](references/memory.md)
+- 离线复读诊断与手动偏好：[references/tools.md](references/tools.md) · [references/growth.md](references/growth.md)
+
+## License
+
+[MIT](LICENSE)
