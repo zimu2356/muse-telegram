@@ -21,7 +21,7 @@ from media import (attachment, check_links, clean_filename, enrich, extension,
 
 MAX_BOTS = 5
 TTL = 180
-VERSION = '2.5.2'
+VERSION = '2.5.1'
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 CST = dt.timezone(dt.timedelta(hours=8))
 ALBUM_TOTAL_LIMIT = 32 * 1024 * 1024

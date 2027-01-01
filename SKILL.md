@@ -3,7 +3,7 @@ name: muse-telegram
 description: Muse 的 Telegram 群聊收发、后台守群与断线自报、图文文件语音收发、链接核验、独立定时成长，以及主人私聊要求的安装、查看提案/变化、暂停和撤回。
 ---
 
-# Muse Telegram 群聊 2.5.2
+# Muse Telegram 群聊 2.5.1
 
 安装、升级、三边同版核对、排障和回退见 [接入](references/install.md)。使用本账号的安全连接器、语气和音色。私聊不触发群聊收发。工具只负责收发和保护边界，不管死怎么说话。
 
