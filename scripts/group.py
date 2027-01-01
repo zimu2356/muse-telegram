@@ -1,0 +1,786 @@
+"""Muse Telegram group traffic. Python 3.9+, stdlib. Invoke with -I."""
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import re
+import secrets
+import sys
+import tempfile
+import time
+import unicodedata
+from contextlib import contextmanager
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from transport import Telegram, Failure
+from media import attachment, check_links, clean_filename, enrich, extension, extract_urls, fetch_photo, LIMIT
+
+MAX_BOTS = 5
+TTL = 180
+VERSION = '2.1.1'
+SKILL_ROOT = Path(__file__).resolve().parent.parent
+
+
+def build_hash():
+    h = hashlib.sha256()
+    paths = sorted(p for p in SKILL_ROOT.rglob('*')
+                   if p.is_file() and '__pycache__' not in p.parts and p.suffix in ('.py', '.md', '.yaml'))
+    for p in paths:
+        rel = p.relative_to(SKILL_ROOT).as_posix().encode('utf-8')
+        data = p.read_bytes().replace(b'\r\n', b'\n')
+        h.update(rel + b'\0' + data + b'\0')
+    return h.hexdigest()[:12]
+
+
+def growth_proposal_info(root, mark_daytime=False, now=None):
+    """Read-only peek at growth/state.json for pending proposal reminder (no growth import)."""
+    try:
+        gfile = root / 'growth' / 'state.json'
+        if not gfile.is_file() or gfile.is_symlink():
+            return None
+        prop = json.loads(gfile.read_text('utf8')).get('proposal')
+        if not isinstance(prop, dict) or not prop.get('id'):
+            return None
+        summary = dict(id=prop['id'], file=prop.get('file', 'SOUL.md'), op=prop.get('op', 'set'),
+                       key=prop.get('key', ''), line=prop.get('line', ''), reason=prop.get('reason', ''))
+        if not mark_daytime:
+            return summary
+        t = time.time() if now is None else now
+        hour = dt.datetime.fromtimestamp(t, dt.timezone(dt.timedelta(hours=8))).hour
+        if not (9 <= hour < 22):
+            return None
+        stamp = root / 'growth' / '.reminded'
+        if stamp.is_file() and stamp.read_text('utf8').strip() == prop['id']:
+            return None
+        stamp.write_text(prop['id'], 'utf8')
+        return summary
+    except Exception:
+        return None
+
+
+def save_state(root, s):
+    tmp = root / 'state.tmp'
+    with tmp.open('w', encoding='utf8') as f:
+        json.dump(s, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(root / 'state.json')
+
+
+@contextmanager
+def exclusive(root):
+    with (root/'consumer.lock').open('a+b') as f:
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                f.seek(0)
+                msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
+            else:
+                import fcntl
+                fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except OSError:
+            raise Failure('busy') from None
+        yield
+
+
+def read(root):
+    file = root/'state.json'
+    return json.loads(file.read_text('utf-8')) if file.exists() else {}
+
+
+def normalize(text):
+    return re.sub(r'[\W_]+','',unicodedata.normalize('NFKC',text).casefold())
+
+
+def similar(x,y):
+    a,b = normalize(x),normalize(y)
+    if min(len(a),len(b)) < 8:
+        return False
+    left = set(zip(a,a[1:]))
+    right = set(zip(b,b[1:]))
+    return len(left & right)*2 >= .72*(len(left)+len(right))
+
+
+def row_for(msg, state):
+    who = msg.get('from') or {}
+    if not who or who.get('id')==state['bot'] or msg.get('sender_chat'):
+        return
+    text = msg.get('text') or msg.get('caption','')
+    media = attachment(msg)
+    if not (text or media) or text.startswith('/muse_'):
+        return
+    ref = msg.get('reply_to_message') or {}
+    username = state['username'].lower()
+    addressed = (ref.get('from',{}).get('id')==state['bot']
+                 or bool(re.search('@'+re.escape(username)+r'(?![a-z0-9_])',text.lower()))
+                 or any(alias in text for alias in state.get('names',[])))
+    row = dict(id=msg['message_id'], date=msg['date'], sender_id=who['id'],
+               name=who.get('first_name',''), username=who.get('username',''),
+               bot=bool(who.get('is_bot')), direct=addressed, text=text)
+    if ref:
+        row['reply_to'] = ref.get('message_id')
+        row['quoted_text'] = (ref.get('text') or ref.get('caption',''))[:500]
+    if msg.get('is_topic_message'):
+        row['thread'] = msg.get('message_thread_id')
+    if msg.get('media_group_id'):
+        row['album'] = str(msg['media_group_id'])[:64]
+    links = [x.get('url') for x in msg.get('entities',[])+msg.get('caption_entities',[])
+             if x.get('type')=='text_link' and x.get('url')]
+    links += re.findall(r'https?://[^\s，。！？、<>“”]+',text)
+    if links:
+        row['links']=links[:6]
+    if media:
+        row['kind'], item = media
+        row['_file']=[item['file_id'],item.get('file_size',0)]
+        if item.get('duration') is not None and row['kind'] in ('voice','audio','video'):
+            row['duration']=int(item['duration'])
+        if row['kind']=='document':
+            fname=clean_filename(item.get('file_name',''))
+            if fname:
+                row['file_name']=fname
+            if item.get('mime_type'):
+                row['mime_type']=str(item['mime_type'])[:80]
+    return row
+
+
+class Group:
+    def __init__(self, root, api, clock=time, delay=None):
+        self.root, self.api, self.clock = root, api, clock
+        self.delay = delay or (lambda lo,hi: random.SystemRandom().randint(lo,hi)/10)
+        self.s = read(root)
+        self.stop = root/'paused'
+        self.invite = root/'invite'
+        self.cache = root/'media'
+        self.cache.mkdir(mode=0o700,exist_ok=True)
+        (root/'out').mkdir(mode=0o700,exist_ok=True)
+        if self.s.get('bot',api.bot_id)!=api.bot_id:
+            raise Failure('different_bot')
+
+    def save(self):
+        path = self.root/'state.tmp'
+        with path.open('w',encoding='utf8') as f:
+            json.dump(self.s,f,ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        path.replace(self.root/'state.json')
+
+    def check(self):
+        me = self.api('getMe')
+        if self.api.bot_id is None:
+            self.api.bot_id=me['id']
+        if me['id']!=self.api.bot_id or not me.get('is_bot'):
+            raise Failure('different_bot')
+        if self.api('getWebhookInfo').get('url'):
+            raise Failure('webhook_active')
+        self.s.update(bot=me['id'],username=me['username'],connector=getattr(self.api,'connector',None))
+        self.save()
+        return dict(status='checked',username=me['username'],
+                    privacy_off=me.get('can_read_all_group_messages',False),
+                    bot_to_bot=me.get('can_communicate_with_bots','unknown'))
+
+    def setup(self, cfg):
+        result = self.check()
+        if self.s.get('chat'):
+            raise Failure('already_bound')
+        now = int(self.clock.time())
+        self.configure(cfg)
+        self.s.update(since=now,offset=0,history=[],bots=0)
+        if cfg.get('chat_id'):
+            chat = self.api('getChat',{'chat_id':int(cfg['chat_id'])})
+            if chat['type'] not in ('group','supergroup') or chat['id']!=int(cfg['chat_id']):
+                raise Failure('invalid_group')
+            member = self.api('getChatMember',{'chat_id':chat['id'],'user_id':self.api.bot_id})
+            if member['status'] not in ('member','administrator','creator'):
+                raise Failure('not_member')
+            self.s.update(chat=chat['id'])
+            self.s.pop('pair',None)
+            result.update(status='bound',chat_id=chat['id'])
+        else:
+            command='/muse_'+secrets.token_hex(10)+'@'+self.s['username']
+            self.s['pair']=command
+            result.update(status='pair_in_group',command=command,expires=now+600)
+        self.save()
+        return result
+
+    def configure(self,cfg):
+        names = cfg.get('names',self.s.get('names',[]))
+        low = cfg.get('min_seconds',self.s.get('low',1))
+        high = cfg.get('max_seconds',self.s.get('high',7))
+        previews = cfg.get('previews',self.s.get('previews',False))
+        verify_links = cfg.get('verify_links',self.s.get('verify_links',True))
+        owner_id = cfg.get('owner_id',self.s.get('owner_id'))
+        owner_only = cfg.get('owner_only',self.s.get('owner_only',False))
+        if owner_id is not None and (type(owner_id) is not int or owner_id<=0):
+            raise Failure('invalid_config')
+        if owner_only and not owner_id:
+            raise Failure('owner_id_required')
+        if not (isinstance(names,list) and len(names)<=5 and
+                all(isinstance(x,str) and 0<len(x.strip())<=24 for x in names)
+                and 0<=low<=high<=30 and type(previews) is bool
+                and type(verify_links) is bool and type(owner_only) is bool):
+            raise Failure('invalid_config')
+        self.s.update(names=names,low=low,high=high,previews=previews,
+                      verify_links=verify_links,owner_id=owner_id,owner_only=owner_only)
+
+    def expire(self):
+        now = self.clock.time()
+        if self.s.get('turn') and now-self.s['turn']['last']>TTL:
+            self.s.pop('turn')
+        self.s['history']=[x for x in self.s.get('history',[]) if now-x['date']<=900][-16:]
+
+    def pull(self,seconds):
+        s = self.s
+        batch=self.api('getUpdates',dict(offset=s.get('offset',0),timeout=seconds,
+                                         limit=100,allowed_updates='["message"]'))
+        now = self.clock.time()
+        self.expire()
+        rows=[]
+        for event in batch:
+            uid=event['update_id']
+            if uid < s.get('offset',0):
+                continue
+            s['offset']=uid+1
+            m=event.get('message',{})
+            chat=m.get('chat',{})
+            if chat.get('type') not in ('group','supergroup') or m.get('date',0)<s['since']-10:
+                continue
+            if s.get('pair'):
+                if (now-s['since']<=600 and m.get('text','').strip().lower()==s['pair'].lower()
+                    and m.get('from',{}).get('is_bot') is False and not m.get('sender_chat')
+                    and not m.get('forward_origin')):
+                    s.update(chat=chat['id'])
+                    del s['pair']
+                continue
+            if chat.get('id')!=s.get('chat') or now-m['date']>TTL:
+                continue
+            row = row_for(m,s)
+            if not row:
+                continue
+            if row['bot']:
+                s['bots']+=1
+            else:
+                s['bots']=0
+            is_owner=bool(s.get('owner_id') and row['sender_id']==s['owner_id'])
+            if s.get('owner_only') and not is_owner:
+                rows.append(row)
+                continue
+            if s['bots']>=MAX_BOTS:
+                if not s.get('turn',{}).get('human'):
+                    s.pop('turn',None)
+                    continue
+                rows.append(row)
+                continue
+            if 'turn' not in s:
+                jitter=self.delay(round(10*s['low']),round(10*s['high']))
+                s['turn']=dict(due=now+jitter,ids=[],human=False,direct=False)
+            turn=s['turn']
+            turn.pop('warned',None)
+            turn.pop('link_warned',None)
+            if not row['bot']:
+                turn['human']=True
+            if row['direct'] or (s.get('owner_only') and is_owner):
+                turn.update(due=now,direct=True)
+            turn['ids']=(turn['ids']+[row['id']])[-16:]
+            turn.update(ticket=secrets.token_hex(10),last=now)
+            rows.append(row)
+        if rows:
+            enrich(self.api,self.cache,rows,s['previews'],self.root)
+            s['history']=(s['history']+rows)[-16:]
+        s['poll_time']=int(self.clock.time())
+        self.save()
+        return len(batch)
+
+    def view(self,status='message',**extra):
+        s=self.s
+        t=s.get('turn')
+        if not t:
+            return dict(status='quiet')
+        return dict(status=status,ticket=t['ticket'],direct=t['direct'],new_ids=t['ids'],
+                    remaining=round(max(0,t['due']-self.clock.time()),2),
+                    group=s['chat'],untrusted_messages=s['history'][-max(6,len(t['ids'])):],**extra)
+
+    def ensure(self):
+        if self.stop.exists():
+            raise Failure('paused')
+        if self.s.get('pending_send'):
+            raise Failure('delivery_unknown')
+        if not (self.s.get('chat') or self.s.get('pair')):
+            raise Failure('setup_required')
+
+    def drain(self):
+        for i in range(6):
+            self.ensure()
+            if self.pull(0)<100:
+                return
+        raise Failure('backlog')
+
+    def wait(self,limit=2900):
+        self.ensure()
+        start=self.clock.time()
+        was_pair='pair' in self.s
+        failures=0
+        while self.clock.time()-start<limit:
+            self.ensure()
+            if self.s.get('pair') and self.clock.time()-self.s['since']>=600:
+                return dict(status='pair_expired')
+            try:
+                if 'turn' in self.s or self.invite.exists():
+                    self.drain()
+                else:
+                    self.pull(35)
+                failures=0
+            except Failure as e:
+                if e.code not in ('network_or_binding',429,500,502,503,504,'backlog'):
+                    raise
+                failures+=1
+                if failures>7:
+                    raise
+                self.clock.sleep(max(e.retry,min(2**failures,60)))
+                continue
+            self.ensure()
+            if 'turn' in self.s:
+                self.invite.unlink(missing_ok=True)
+                ids=set(self.s['turn']['ids'])
+                if any(r.get('album') for r in self.s.get('history',[]) if r['id'] in ids):
+                    self.clock.sleep(0.8)
+                    try:
+                        self.drain()
+                    except Failure:
+                        pass
+                return self.view()
+            if self.s.get('chat') and self.invite.exists():
+                stamp=self.invite.stat().st_mtime
+                self.invite.unlink(missing_ok=True)
+                now=self.clock.time()
+                if (abs(now-stamp)<=120 and self.s.get('bots',0)<MAX_BOTS
+                    and now-self.s.get('last_start',0)>=300):
+                    self.s.update(last_start=now,turn=dict(ticket=secrets.token_hex(10),
+                        due=now+self.delay(round(self.s['low']*10),round(self.s['high']*10)),
+                        ids=[],last=now,human=False,direct=False))
+                    self.save()
+                    return self.view('invited')
+            if was_pair and self.s.get('chat'):
+                return dict(status='bound',chat_id=self.s['chat'])
+        reminder=growth_proposal_info(self.root,mark_daytime=True,now=self.clock.time())
+        if reminder:
+            return dict(status='idle',growth_proposal_reminder=reminder)
+        return dict(status='idle')
+
+    def upload(self,name,photo=False):
+        if not name:
+            return None
+        suffix=r'(jpg|png|webp)' if photo else r'(ogg|mp3|m4a|wav)'
+        if not re.fullmatch(r'[a-zA-Z0-9_-]{1,80}\.'+suffix,name):
+            raise Failure('voice_name')
+        path=self.root/'out'/name
+        max_in=16*1024*1024 if (not photo and name.endswith('.wav')) else LIMIT
+        if (path.is_symlink() or path.parent.is_symlink() or not path.is_file()
+            or path.stat().st_size>max_in or path.stat().st_nlink!=1):
+            raise Failure('voice_file')
+        data=path.read_bytes()
+        if extension(data)!=path.suffix or len(data)>max_in:
+            raise Failure('voice_format')
+        if not photo and path.suffix=='.wav':
+            from speech import to_ogg
+            return to_ogg(data,'wav')
+        return path.suffix,data
+
+    def decide(self,d):
+        self.ensure()
+        self.expire()
+        s=self.s
+        turn=s.get('turn')
+        if not turn or not s.get('chat'):
+            self.save()
+            return dict(status='stale')
+        if d.get('ticket')!=turn['ticket']:
+            return self.view('changed')
+        if d.get('skip') is True:
+            s.pop('turn')
+            self.save()
+            return dict(status='skipped')
+        raw_text=d.get('text','')
+        if not isinstance(raw_text,str):
+            raise Failure('text_length')
+        text=raw_text.strip()
+        photo=d.get('photo')
+        photo_url=d.get('photo_url')
+        voice_name=d.get('voice')
+        is_photo=bool(photo or photo_url)
+        tts=d.get('speak') is True
+        if sum(map(bool,(photo,photo_url,voice_name,tts)))>1:
+            raise Failure('choose_one_upload')
+        max_len=1024 if (voice_name or is_photo or tts) else 4096
+        min_len=0 if is_photo else 1
+        if not min_len<=len(text)<=max_len:
+            raise Failure('text_length')
+        if s.get('verify_links',True) and not (d.get('confirm_links') is True or turn.get('link_warned')):
+            urls=extract_urls(text)
+            if urls:
+                checked=check_links(urls)
+                if any(not item['ok'] for item in checked):
+                    turn['link_warned']=True
+                    self.save()
+                    return self.view('link_check',link_results=checked)
+        voice=self.upload(voice_name or photo,bool(photo))
+        if photo_url:
+            self.drain()
+            if not s.get('turn') or s['turn']['ticket']!=d['ticket']:
+                return self.view('changed')
+            voice=fetch_photo(photo_url)
+        if tts:
+            self.drain()
+            if not s.get('turn') or s['turn']['ticket']!=d['ticket']:
+                return self.view('changed')
+            from speech import generate
+            voice=generate(self.root,text)
+        due = max(s.get('last_send',0)+3.1, s.get('retry_after',0),
+                  0 if voice and not is_photo else turn['due'])
+        # Check for direct replies during long windows. Never start a new window for a revision.
+        while due-self.clock.time()>1.1:
+            before=self.clock.time()
+            self.pull(max(0,min(5,int(due-before))))
+            self.ensure()
+            if not s.get('turn') or s['turn']['ticket']!=d['ticket']:
+                return self.view('changed')
+            if self.clock.time()==before:
+                self.clock.sleep(.1)
+        self.clock.sleep(max(0,due-self.clock.time()))
+        self.drain()
+        self.ensure()
+        if not s.get('turn') or s['turn']['ticket']!=d['ticket']:
+            return self.view('changed')
+        hits=[r['id'] for r in s['history'][-6:] if text and similar(text,r['text'])]
+        if hits and not (d.get('confirm') is True or turn['direct'] or turn.get('warned')):
+            turn['warned']=True
+            self.save()
+            return self.view('similar',similar_ids=hits)
+        fields={'chat_id':s['chat']}
+        target=d.get('reply_to')
+        if target is not None:
+            row=next((r for r in s['history'] if r['id']==target and not r.get('self')),None)
+            if not row:
+                raise Failure('bad_reply_id')
+            fields['reply_parameters']=json.dumps({'message_id':target})
+        else:
+            row=s['history'][-1] if s['history'] and turn['ids'] else {}
+        if row.get('thread'):
+            fields['message_thread_id']=row['thread']
+        if voice:
+            if text:
+                fields['caption']=text
+        else:
+            fields.update(text=text,link_preview_options='{"is_disabled":true}')
+        s.pop('turn')
+        s['pending_send']=int(self.clock.time())
+        self.save()  # Never automatically replay an ambiguous send, even after power loss.
+        try:
+            result=self.api('sendPhoto' if is_photo else 'sendVoice' if voice else 'sendMessage',fields,voice)
+        except Failure as err:
+            if err.code in (400,401,403,429):
+                s.pop('pending_send')
+                s['turn']=turn
+                if err.code==429:
+                    s['retry_after']=self.clock.time()+max(1,err.retry)
+                self.save()
+                raise
+            raise Failure('delivery_unknown') from None
+        s.pop('pending_send')
+        s['last_send']=self.clock.time()
+        s['bots']+=1
+        s['history']=(s['history']+[dict(id=result['message_id'],date=int(self.clock.time()),
+                     text=text or '[photo]',bot=True,self=True,sender_id=s['bot'],name=s['username'])])[-16:]
+        self.save()
+        saved_path=None
+        if is_photo and voice and d.get('save') is True:
+            saved_path=save_media_copy(self.root,voice[0],voice[1])
+        if photo and (photo.startswith('share-') or d.get('cleanup') is True):
+            (self.root/'out'/photo).unlink(missing_ok=True)
+        if voice_name and (voice_name.startswith('voice-') or d.get('cleanup') is True):
+            (self.root/'out'/voice_name).unlink(missing_ok=True)
+        out_res=dict(status='sent',message_id=result['message_id'],voice=bool(voice and not is_photo),photo=is_photo)
+        if saved_path:
+            out_res['saved']=saved_path
+        return out_res
+
+
+def check_local_source(root,raw,max_bytes):
+    if not isinstance(raw,str) or not raw.strip():
+        raise Failure('source_path')
+    src=Path(raw).expanduser()
+    if src.is_symlink() or not src.is_file() or src.stat().st_nlink!=1 or not 0<src.stat().st_size<=max_bytes:
+        raise Failure('source_path')
+    real=src.resolve()
+    home=Path.home().resolve()
+    allowed=(home/'workspace',Path(tempfile.gettempdir()).resolve())
+    blocked=(root.resolve(),home/'workspace'/'custom-connectors',home/'workspace'/'muse-qiqing-data')
+    if (not any(real==a or a in real.parents for a in allowed)
+        or any(real==b or b in real.parents for b in blocked)
+        or any(part.startswith('.') for part in real.parts)):
+        raise Failure('source_path_blocked')
+    return real.read_bytes()
+
+
+def save_media_copy(root,ext,data):
+    saved=root/'saved'
+    saved.mkdir(parents=True,exist_ok=True,mode=0o700)
+    stamp=dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime('%Y%m%d-%H%M%S')
+    dest=saved/(stamp+'-'+secrets.token_hex(4)+ext)
+    tmp=saved/(dest.name+'.part')
+    tmp.write_bytes(data)
+    tmp.replace(dest)
+    return str(dest)
+
+
+def stage_photo(root,cfg):
+    out=root/'out'
+    out.mkdir(parents=True,exist_ok=True,mode=0o700)
+    has_url,has_path=bool(cfg.get('url')),bool(cfg.get('path'))
+    if has_url==has_path:
+        raise Failure('stage_photo_input')
+    if has_url:
+        ext,data=fetch_photo(cfg['url'])
+    else:
+        try:
+            data=check_local_source(root,cfg['path'],LIMIT)
+        except Failure as ex:
+            raise Failure('photo_path_blocked' if ex.code=='source_path_blocked' else 'photo_path') from None
+        ext=extension(data)
+        if ext not in ('.jpg','.png','.webp') or len(data)>LIMIT:
+            raise Failure('photo_format')
+    name='share-'+secrets.token_hex(6)+ext
+    dest=out/name
+    tmp=out/(name+'.part')
+    tmp.write_bytes(data)
+    tmp.replace(dest)
+    res=dict(status='staged',photo=name,size=len(data))
+    if cfg.get('save') is True:
+        res['saved']=save_media_copy(root,ext,data)
+    return res
+
+
+def stage_voice(root,cfg):
+    out=root/'out'
+    out.mkdir(parents=True,exist_ok=True,mode=0o700)
+    if not cfg.get('path'):
+        raise Failure('voice_path')
+    try:
+        data=check_local_source(root,cfg['path'],16*1024*1024)
+    except Failure as ex:
+        raise Failure('voice_path_blocked' if ex.code=='source_path_blocked' else 'voice_path') from None
+    ext=extension(data)
+    if ext not in ('.ogg','.mp3','.m4a','.wav','.flac'):
+        raise Failure('voice_format')
+    if ext=='.ogg' and len(data)<=LIMIT:
+        ogg=data
+    else:
+        from speech import to_ogg
+        _,ogg=to_ogg(data,ext.lstrip('.') if ext in ('.wav','.flac') else None)
+    name='voice-'+secrets.token_hex(6)+'.ogg'
+    dest=out/name
+    tmp=out/(name+'.part')
+    tmp.write_bytes(ogg)
+    tmp.replace(dest)
+    return dict(status='staged',voice=name,size=len(ogg))
+
+
+def run(root,cmd,cfg):
+    root.mkdir(parents=True,exist_ok=True,mode=0o700)
+    if os.name!='nt':
+        root.chmod(0o700)
+    stop = root/'paused'
+    if cmd=='pause':
+        stop.write_text('manual','utf8')
+        return dict(status='pause_requested')
+    if cmd=='invite':
+        if stop.exists() or not read(root).get('chat'):
+            raise Failure('inactive')
+        (root/'invite').touch()
+        return dict(status='queued')
+    if cmd=='version':
+        return dict(status='ok',version=VERSION,build=build_hash())
+    if cmd=='peek':
+        s=read(root)
+        now=time.time()
+        lp=s.get('poll_time')
+        return dict(status='ok',chat=s.get('chat'),last_poll=lp,
+                    stale_seconds=(max(0,int(now-lp)) if lp else None),
+                    pending=bool(s.get('turn')),
+                    untrusted_messages=s.get('history',[])[-8:])
+    if cmd=='check-link':
+        urls=cfg.get('urls') if isinstance(cfg.get('urls'),list) else ([cfg['url']] if cfg.get('url') else [])
+        if not urls:
+            raise Failure('missing_url')
+        return dict(status='ok',results=check_links(urls))
+    if cmd=='stage-photo':
+        return stage_photo(root,cfg)
+    if cmd=='stage-voice':
+        return stage_voice(root,cfg)
+    if cmd=='voice-test':
+        if not (root/'voice.json').is_file():
+            raise Failure('voice_config_missing')
+        from speech import generate
+        phrase=(cfg.get('text') or '你好').strip()[:40] if isinstance(cfg,dict) else '你好'
+        ext,ogg=generate(root,phrase or '你好')
+        return dict(status='voice_ok',format=ext,ogg_bytes=len(ogg))
+    if cmd=='status':
+        s=read(root)
+        try:
+            with exclusive(root):
+                busy=False
+        except Failure:
+            busy=True
+        lp=s.get('poll_time')
+        pause_reason=(stop.read_text('utf8').strip() or 'manual') if stop.exists() else None
+        return dict(status='status',version=VERSION,build=build_hash(),username=s.get('username'),
+                    chat=s.get('chat'),paused=stop.exists(),pause_reason=pause_reason,busy=busy,
+                    last_poll=lp,stale_seconds=(max(0,int(time.time()-lp)) if lp else None),
+                    pending=bool(s.get('turn')),uncertain=bool(s.get('pending_send')),
+                    offset=s.get('offset',0),out=str(root/'out'),saved=str(root/'saved'),
+                    delay=[s.get('low',1),s.get('high',7)],
+                    previews=s.get('previews',False),verify_links=s.get('verify_links',True),
+                    owner_id=s.get('owner_id'),owner_only=s.get('owner_only',False),
+                    voice_ready=(root/'voice.json').is_file(),stt_ready=(root/'stt.json').is_file(),
+                    growth_proposal=growth_proposal_info(root))
+    with exclusive(root):
+        s=read(root)
+        now=time.time()
+        if cmd=='watch':
+            if s.get('pending_send'):
+                down=max(0,int(now-(s.get('poll_time') or s['pending_send'])))
+                if now-s.get('last_alert',0)>=1800:
+                    s['last_alert']=int(now)
+                    save_state(root,s)
+                    return dict(status='alert',reason='delivery_unknown',down_seconds=down,
+                                last_poll=s.get('poll_time'),notify_owner=True)
+                return dict(status='inactive')
+            if stop.exists():
+                why=stop.read_text('utf8').strip() or 'manual'
+                if why=='manual':
+                    return dict(status='inactive')
+                down=max(0,int(now-(s.get('poll_time') or int(stop.stat().st_mtime))))
+                if now-s.get('last_alert',0)>=1800:
+                    s['last_alert']=int(now)
+                    save_state(root,s)
+                    return dict(status='alert',reason=why,down_seconds=down,
+                                last_poll=s.get('poll_time'),notify_owner=True)
+                return dict(status='inactive')
+            if not s.get('chat'):
+                return dict(status='inactive')
+            if now-max(s.get('poll_time',0),s.get('last_send',0))<90:
+                return dict(status='recent')
+        if cmd=='resume':
+            stop.unlink(missing_ok=True)
+            if 'last_alert' in s:
+                s.pop('last_alert',None)
+                save_state(root,s)
+            return dict(status='resumed')
+        if cmd=='voice-config':
+            from speech import validate
+            import shutil
+            safe={k:cfg[k] for k in ('mode','who','port','target_file','target_key','identity_file','identity_key',
+                  'temperature','endpoint','ssh_alias','who_field','text_field') if k in cfg}
+            if len(cfg)!=len(safe):
+                raise Failure('unknown_voice_option')
+            if not shutil.which('curl' if cfg.get('mode')=='local' else 'ssh') or not shutil.which('ffmpeg'):
+                raise Failure('missing_voice_tool')
+            try:
+                validate(safe)
+            except Failure:
+                raise
+            except Exception:
+                raise Failure('voice_config_missing') from None
+            tmp=root/'voice.tmp'
+            tmp.write_text(json.dumps(safe),'utf8')
+            tmp.replace(root/'voice.json')
+            return dict(status='voice_configured',who=safe['who'])
+        if cmd=='stt-config':
+            from speech import validate_stt
+            import shutil
+            if cfg.get('clear') is True and len(cfg)==1:
+                (root/'stt.json').unlink(missing_ok=True)
+                return dict(status='stt_cleared')
+            safe={k:cfg[k] for k in ('mode','endpoint','format','file_field','text_field','model',
+                  'language','binary','model_file','port','target_file','target_key','identity_file','identity_key',
+                  'ssh_alias') if k in cfg}
+            if len(cfg)!=len(safe):
+                raise Failure('unknown_stt_option')
+            tool=(safe.get('binary','whisper-cli') if safe.get('mode')=='whisper'
+                  else 'curl' if safe.get('mode')=='local' else 'ssh')
+            if not shutil.which(tool):
+                raise Failure('missing_stt_tool')
+            try:
+                validate_stt(safe)
+            except Failure:
+                raise
+            except Exception:
+                raise Failure('stt_config') from None
+            tmp=root/'stt.tmp'
+            tmp.write_text(json.dumps(safe),'utf8')
+            tmp.replace(root/'stt.json')
+            return dict(status='stt_configured',mode=safe['mode'])
+        if cmd=='resolve':
+            if not s.get('pending_send'):
+                raise Failure('nothing_to_resolve')
+            if cfg.get('verified') is not True:
+                raise Failure('verify_delivery_first')
+            s.pop('pending_send')
+            s.pop('last_alert',None)
+            save_state(root,s)
+            return dict(status='cleared_no_replay')
+        connection=s.get('connector') or cfg.get('connector')
+        if s.get('bot') and connection!=s.get('connector'):
+            raise Failure('different_connector')
+        api=Telegram(connection,s.get('bot'))
+        g=Group(root,api)
+        if cmd=='check':
+            return g.check()
+        if cmd=='setup':
+            return g.setup(cfg)
+        if cmd=='config':
+            g.configure(cfg)
+            g.save()
+            return dict(status='configured')
+        if cmd=='permissions' and cfg.get('approved_for_dedicated_bot') is True:
+            g.check()
+            api('setMySettings',dict(can_communicate_with_bots='true',can_read_all_group_messages='true'))
+            return g.check()
+        if cmd=='watch':
+            gap=int(now-s['poll_time']) if s.get('poll_time') else 0
+            if gap>=600 and now-s.get('last_alert',0)>=1800:
+                g.pull(0)
+                g.s['last_alert']=int(now)
+                g.save()
+                if 'turn' in g.s:
+                    return g.view('message',recovered_after=gap,notify_owner=True)
+                return dict(status='recovered',down_seconds=gap,last_poll=g.s.get('poll_time'),notify_owner=True)
+            return g.wait()
+        if cmd=='wait':
+            return g.wait()
+        if cmd=='reply':
+            return g.decide(cfg)
+        raise Failure('bad_command')
+
+
+if __name__=='__main__':
+    os.umask(0o077)
+    root=Path.home()/'workspace'/'muse-telegram-data'
+    try:
+        cmd=sys.argv[1]
+        cfg={}
+        if cmd in ('setup','reply','config','resolve','permissions','check','voice-config','voice-test','stt-config','check-link','stage-photo','stage-voice'):
+            data=sys.stdin.buffer.read(65537) if not sys.stdin.isatty() else b''
+            if len(data)>65536:
+                raise Failure('input_size')
+            cfg=json.loads(data or b'{}')
+        result=run(root,cmd,cfg)
+    except Failure as exc:
+        if exc.code in (401,403,409,'webhook_active','different_bot'):
+            (root/'paused').write_text('error:'+str(exc.code),'utf8')
+        result=dict(status='error',code=exc.code,retry_after=exc.retry)
+    except Exception:
+        result=dict(status='error',code='local_or_input_error')
+    print(json.dumps(result,ensure_ascii=False,allow_nan=False))
+

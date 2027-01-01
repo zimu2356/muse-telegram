@@ -1,0 +1,637 @@
+"""All Telegram requests, credentials and timers are simulated."""
+import sys
+import os
+import json
+import tempfile
+import unittest
+from unittest import mock
+from pathlib import Path
+
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from group import Group, Failure, exclusive, run, read, MAX_BOTS
+from media import Metadata, safe_url
+from transport import encode, Telegram
+
+
+class Clock:
+    t=100000
+    def time(self): return self.t
+    def sleep(self,seconds):
+        assert seconds>=0
+        self.t+=seconds
+
+
+class MockBot:
+    bot_id=96001
+    hook=''
+    def __init__(self,clock):
+        self.c=clock
+        self.events=[]
+        self.sent=[]
+        self.uid=0
+        self.errors=[]
+        self.fail=None
+        self.files=[]
+    def receive(self,text,bot=False,chat=-100,**extras):
+        self.uid+=1
+        msg={'chat':{'type':'supergroup','id':chat},'message_id':self.uid,
+             'date':int(self.c.time()),'text':text,'from':{'id':123,'is_bot':bot}}
+        msg.update(extras)
+        self.events.append({'message':msg,'update_id':self.uid})
+    def download(self,fid,limit):
+        self.files.append(fid)
+        return {'pic':b'\xff\xd8\xff123','note':b'OggS456',
+                'pdf':b'%PDF-1.4\nhello','txt':'你好世界'.encode('utf-8'),
+                'exe':b'MZ\x90\x00bad','vid':b'\x00\x00\x00\x18ftypmp42\x00\x00'}[fid]
+    def __call__(self,method,fields=None,voice=None):
+        if method=='getMe': return dict(id=self.bot_id,is_bot=True,username='A_Bot')
+        if method=='getWebhookInfo': return dict(url=self.hook)
+        if method=='getChat': return dict(type='supergroup',id=fields['chat_id'])
+        if method=='getChatMember': return dict(status='member')
+        if method=='getUpdates':
+            if self.errors: raise Failure(self.errors.pop(0))
+            events=[e for e in self.events if e['update_id']>=fields['offset']][:100]
+            if not events: self.c.sleep(fields['timeout'])
+            return events
+        if method in ('sendMessage','sendVoice','sendPhoto'):
+            if self.fail: raise Failure(self.fail,6)
+            self.sent.append((method,fields,voice))
+            return {'message_id':880+len(self.sent)}
+        raise AssertionError(method)
+
+
+class Cases(unittest.TestCase):
+    def setUp(self):
+        td=tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root=Path(td.name)
+        self.c=Clock()
+        self.api=MockBot(self.c)
+        self.g=Group(self.root,self.api,self.c,lambda a,b:b/10)
+        self.g.setup({'chat_id':-100,'names':['小蓝']})
+
+    def hear(self,text='有人吗',**args):
+        self.api.receive(text,**args)
+        return self.g.wait(50)['ticket']
+
+    def answer(self,ticket,text='在呀',**kw):
+        return self.g.decide(dict(ticket=ticket,text=text,**kw))
+
+    def test_normal_and_restart(self):
+        t=self.hear()
+        self.c.sleep(4)
+        self.g=Group(self.root,self.api,self.c)
+        self.assertEqual(self.answer(t)['status'],'sent')
+        self.assertEqual(self.c.t,100007)
+        self.assertEqual(self.answer(t)['status'],'stale')
+        self.assertEqual(self.g.wait(5)['status'],'idle')
+        self.assertEqual(len(self.api.sent),1)
+
+    def test_new_during_delay(self):
+        t=self.hear()
+        self.api.receive('先别接')
+        view=self.answer(t)
+        self.assertEqual(view['status'],'changed')
+        self.assertEqual(view['untrusted_messages'][-1]['text'],'先别接')
+        self.assertEqual(self.answer(t,skip=True)['status'],'changed')
+        self.assertEqual(self.answer(view['ticket'],skip=True)['status'],'skipped')
+        self.assertFalse(self.api.sent)
+
+    def test_latest_before_send(self):
+        t=self.hear()
+        self.c.sleep(10)
+        self.api.receive('改成别的')
+        v=self.answer(t)
+        self.assertFalse(self.api.sent)
+        self.answer(v['ticket'],'改好')
+        self.assertEqual(self.c.t,100010)
+
+    def test_mentions(self):
+        self.answer(self.hear('小蓝 在吗'))
+        self.assertEqual(self.c.t,100000)
+        self.c.sleep(10)
+        self.answer(self.hear('@a_bot'))
+        self.assertEqual(self.c.t,100010)
+
+    def test_single_consumer(self):
+        with exclusive(self.root):
+            self.assertTrue(run(self.root,'status',{})['busy'])
+            with self.assertRaisesRegex(Failure,'busy'):
+                run(self.root,'watch',{})
+        self.assertFalse(run(self.root,'status',{})['busy'])
+
+    def test_pause(self):
+        t=self.hear()
+        run(self.root,'pause',{})
+        with self.assertRaisesRegex(Failure,'paused'): self.answer(t)
+        self.assertFalse(self.api.sent)
+        run(self.root,'resume',{})
+        self.assertEqual(self.answer(t)['status'],'sent')
+
+    def test_network(self):
+        self.api.errors=['network_or_binding',502,429]
+        self.hear()
+        self.assertEqual(self.c.t,100014)
+        self.api.errors=[409]
+        with self.assertRaisesRegex(Failure,'409'): self.g.wait(50)
+
+    def test_uncertain(self):
+        t=self.hear()
+        self.api.fail='network_or_binding'
+        with self.assertRaisesRegex(Failure,'delivery_unknown'): self.answer(t)
+        self.assertTrue(read(self.root)['pending_send'])
+        with self.assertRaisesRegex(Failure,'delivery_unknown'): self.answer(t)
+        run(self.root,'resolve',dict(verified=True))
+        self.assertNotIn('turn',read(self.root))
+
+    def test_429(self):
+        t=self.hear()
+        self.api.fail=429
+        with self.assertRaisesRegex(Failure,'429'): self.answer(t)
+        self.api.fail=None
+        self.answer(t)
+        self.assertEqual(self.c.t,100013)
+
+    def test_hint_only(self):
+        t=self.hear('我还是喜欢这个蓝色蝴蝶结')
+        self.assertEqual(self.answer(t,'我还是喜欢这个蓝色蝴蝶结！')['status'],'similar')
+        self.assertEqual(self.answer(t,'我还是喜欢这个蓝色蝴蝶结！')['status'],'sent')
+
+    def test_common_opening(self):
+        t=self.hear('好你去改，我陪她待着')
+        self.assertEqual(self.answer(t,'好你去改，记得留着我的语音')['status'],'sent')
+
+    def test_other_chat(self):
+        self.api.receive('别的群',chat=-200,voice=dict(file_id='note'))
+        self.api.receive('自己发的',**{'from':dict(id=self.api.bot_id,is_bot=True)})
+        self.assertEqual(self.g.wait(5)['status'],'idle')
+        self.assertFalse(self.api.files)
+        self.assertNotIn('别的群',str(self.g.s))
+
+    def test_loop(self):
+        for i in range(MAX_BOTS):
+            self.api.receive('一起接龙',bot=True)
+        self.assertEqual(self.g.wait(5)['status'],'idle')
+        self.assertTrue(self.hear('别接了'))
+        self.assertEqual(self.g.s['bots'],0)
+
+    def test_media(self):
+        self.api.receive('',photo=[dict(width=100,height=100,file_id='pic')])
+        self.api.receive('',voice=dict(file_id='note'))
+        rows=self.g.wait()['untrusted_messages']
+        self.assertTrue(Path(rows[0]['local']).read_bytes().endswith(b'123'))
+        self.assertTrue(Path(rows[1]['local']).read_bytes().endswith(b'456'))
+        self.assertNotIn('_file',str(rows))
+
+    def test_voice(self):
+        t=self.hear()
+        with self.assertRaisesRegex(Failure,'voice_name'): self.answer(t,voice='../other.ogg')
+        (self.root/'out'/'test.ogg').write_bytes(b'OggS123')
+        self.answer(t,voice='test.ogg')
+        self.assertEqual(self.c.t,100000)
+        self.assertEqual(self.api.sent[0][0],'sendVoice')
+        self.assertEqual(self.api.sent[0][1]['caption'],'在呀')
+
+    def test_setup(self):
+        with tempfile.TemporaryDirectory() as path:
+            g=Group(Path(path),self.api,self.c)
+            pair=g.setup({})
+            self.api.receive(pair['command'],bot=True,chat=-234)
+            self.api.receive(pair['command'],chat=-987)
+            self.assertEqual(g.wait()['chat_id'],-987)
+            self.assertNotIn('pair',g.s)
+
+    def test_invite(self):
+        run(self.root,'invite',{})
+        os.utime(self.g.invite,(self.c.t,self.c.t))
+        v=self.g.wait(45)
+        self.assertEqual(v['status'],'invited')
+        self.answer(v['ticket'],'自己说一句')
+        self.assertEqual(len(self.api.sent),1)
+
+    def test_photo(self):
+        t=self.hear()
+        (self.root/'out'/'test.jpg').write_bytes(b'\xff\xd8\xff123')
+        self.answer(t,photo='test.jpg',reply_to=1)
+        method,fields,attachment=self.api.sent[0]
+        self.assertEqual(method,'sendPhoto')
+        self.assertIn(b'name="photo"',encode(fields,attachment)[0])
+        self.assertEqual(json.loads(fields['reply_parameters'])['message_id'],1)
+
+    def test_tts_during_interrupt(self):
+        t=self.hear()
+        def generate(root,text):
+            self.api.receive('等一下')
+            return '.ogg',b'OggS'
+        with mock.patch('speech.generate',side_effect=generate):
+            self.assertEqual(self.answer(t,speak=True)['status'],'changed')
+        self.assertFalse(self.api.sent)
+
+    def test_speech(self):
+        from speech import generate
+        (self.root/'voice.json').write_text(json.dumps({'who':'test','ssh_alias':'test','endpoint':'http://localhost:9001/speak'}))
+        with mock.patch('speech.shutil.which',return_value='ffmpeg'),mock.patch('speech.subprocess.run') as proc:
+            proc.side_effect=[mock.Mock(stdout=b'RIFF1234WAVE'),mock.Mock(stdout=b'OggS')]
+            phrase='这句带有 "$()" 和换行\n符号'
+            self.assertEqual(generate(self.root,phrase),('.ogg',b'OggS'))
+            call=proc.call_args_list[0]
+            self.assertNotIn(phrase,str(call.args))
+            self.assertEqual(json.loads(call.kwargs['input'])['text'],phrase)
+
+    def test_voice_not_wav(self):
+        from speech import generate
+        (self.root/'voice.json').write_text(json.dumps({'who':'test','ssh_alias':'test'}))
+        with mock.patch('speech.shutil.which',return_value='ffmpeg'),mock.patch('speech.synthesize',return_value=b'error'):
+            with self.assertRaisesRegex(Failure,'not_wav'): generate(self.root,'test')
+
+    def test_configurable_target(self):
+        from speech import destination,validate
+        p=self.root/'test.conf'
+        p.write_text("export VOICE_NODE='alice@audio.example'\n",encoding='utf8')
+        config=dict(target_file=str(p),target_key='VOICE_NODE',port=2300,who='voice-A',
+                    endpoint='http://127.0.0.1:9900/api/speech')
+        self.assertEqual(destination(config),'alice@audio.example')
+        with mock.patch('shutil.which',return_value='mock'):
+            self.assertEqual(run(self.root,'voice-config',config)['status'],'voice_configured')
+        self.assertNotIn('alice@',(self.root/'voice.json').read_text('utf8'))
+        p.write_text('VOICE_NODE=$(false)',encoding='utf8')
+        with self.assertRaisesRegex(Failure,'voice_target_missing'): validate(config)
+
+    def test_local_voice_options(self):
+        from speech import generate
+        cfg=dict(mode='local',who='own-voice',who_field='speaker',text_field='prompt',
+                 endpoint='http://127.0.0.1:3210/api')
+        with mock.patch('shutil.which',return_value='mock'),mock.patch('speech.subprocess.run') as proc:
+            run(self.root,'voice-config',cfg)
+            proc.side_effect=[mock.Mock(stdout=b'RIFF1234WAVE'),mock.Mock(stdout=b'OggS')]
+            generate(self.root,'hi')
+            call=proc.call_args_list[0]
+            self.assertEqual(call.args[0][0],'curl')
+            self.assertIn(cfg['endpoint'],call.args[0])
+            self.assertEqual(json.loads(call.kwargs['input']),dict(speaker='own-voice',prompt='hi'))
+
+    def test_reply_address(self):
+        self.answer(self.hear('你呢',reply_to_message={'message_id':7,'from':{'id':96001}}))
+        self.assertEqual(self.c.t,100000)
+
+    def test_zero_delay(self):
+        self.g.configure({'max_seconds':0,'min_seconds':0})
+        self.answer(self.hear())
+        self.assertEqual(self.c.t,100000)
+
+    def test_watch_recovery(self):
+        with mock.patch('group.Telegram',return_value=self.api),mock.patch('group.time.time',return_value=self.c.t):
+            self.api.receive('test')
+            self.assertEqual(run(self.root,'watch',{})['status'],'message')
+            self.assertEqual(run(self.root,'watch',{})['status'],'recent')
+
+    def test_hook(self):
+        self.api.hook='private'
+        with self.assertRaisesRegex(Failure,'webhook_active'): self.g.check()
+
+    def test_stale(self):
+        t=self.hear()
+        self.c.sleep(181)
+        self.assertEqual(self.answer(t)['status'],'stale')
+
+    def test_preview(self):
+        p=Metadata()
+        p.feed('<meta property="og:description" content="hi"><title>fun</title>')
+        self.assertEqual(p.info,{'description':'hi','title':'fun'})
+        for url in ['file:///a','https://127.0.0.1','https://[::1]/a','https://localhost/a',
+                    'https://test.local/a','https://www.douyin.com@local/a','http://example.com/a']:
+            self.assertFalse(safe_url(url))
+        self.assertTrue(safe_url('https://v.douyin.com/example'))
+        self.assertTrue(safe_url('https://example.com/article'))
+        self.assertTrue(safe_url('http://example.com/a',allow_http=True))
+
+    def test_pair_clock_skew_and_whitespace(self):
+        with tempfile.TemporaryDirectory() as path:
+            g=Group(Path(path),self.api,self.c)
+            pair=g.setup({})
+            self.api.receive('  '+pair['command']+'  ',chat=-987,date=int(self.c.time())-5)
+            self.assertEqual(g.wait()['chat_id'],-987)
+
+    def test_max_bots_keeps_human_turn_context(self):
+        self.api.receive('大家聊什么呢',bot=False)
+        for i in range(MAX_BOTS):
+            self.api.receive('机器人第'+str(i),bot=True)
+        view=self.g.wait(50)
+        self.assertEqual(view['status'],'message')
+        texts=[m['text'] for m in view['untrusted_messages']]
+        self.assertIn('机器人第'+str(MAX_BOTS-1),texts)
+
+    def test_check_link_and_reply_verify_links(self):
+        with exclusive(self.root):
+            with mock.patch('group.check_links',return_value=[{'url':'https://example.com/ok','ok':True,'http_status':200,'reason':'ok'}]):
+                res=run(self.root,'check-link',{'url':'https://example.com/ok'})
+                self.assertEqual(res['status'],'ok')
+                self.assertTrue(res['results'][0]['ok'])
+        t=self.hear()
+        with mock.patch('group.check_links',return_value=[{'url':'https://example.com/404','ok':False,'http_status':404,'reason':'not_found'}]):
+            warn=self.answer(t,'看这个 https://example.com/404')
+            self.assertEqual(warn['status'],'link_check')
+            self.assertFalse(self.api.sent)
+            sent=self.answer(t,'看这个 https://example.com/404',confirm_links=True)
+            self.assertEqual(sent['status'],'sent')
+
+    def test_photo_url_and_stage_photo_and_webp(self):
+        webp=b'RIFF\x10\x00\x00\x00WEBPVP8 '
+        t=self.hear()
+        with mock.patch('group.fetch_photo',return_value=('.webp',webp)):
+            res=self.answer(t,'',photo_url='https://example.com/pic.webp')
+            self.assertEqual(res['status'],'sent')
+            self.assertTrue(res['photo'])
+            self.assertEqual(self.api.sent[-1][0],'sendPhoto')
+            self.assertNotIn('caption',self.api.sent[-1][1])
+        with exclusive(self.root):
+            with mock.patch('group.fetch_photo',return_value=('.jpg',b'\xff\xd8\xff123')):
+                staged=run(self.root,'stage-photo',{'url':'https://example.com/a.jpg'})
+                self.assertEqual(staged['status'],'staged')
+                fname=staged['photo']
+        self.assertTrue((self.root/'out'/fname).is_file())
+        self.c.sleep(10)
+        t2=self.hear('再发一张')
+        self.assertEqual(self.answer(t2,'看',photo=fname)['status'],'sent')
+        self.assertFalse((self.root/'out'/fname).exists())
+        with self.assertRaisesRegex(Failure,'photo_path_blocked'):
+            run(self.root,'stage-photo',{'path':str(self.root/'state.json')})
+
+    def test_stt_config_and_auto_transcript(self):
+        cfg=dict(mode='local',endpoint='http://127.0.0.1:8768/v1/audio/transcriptions',format='multipart',language='zh')
+        with mock.patch('shutil.which',return_value='curl'):
+            self.assertEqual(run(self.root,'stt-config',cfg)['status'],'stt_configured')
+        self.assertTrue(run(self.root,'status',{})['stt_ready'])
+        with mock.patch('speech.transcribe',return_value='今晚吃火锅'):
+            self.api.receive('',voice=dict(file_id='note'))
+            rows=self.g.wait()['untrusted_messages']
+            self.assertEqual(rows[-1]['transcript'],'今晚吃火锅')
+        self.assertEqual(run(self.root,'stt-config',{'clear':True})['status'],'stt_cleared')
+        self.assertFalse(run(self.root,'status',{})['stt_ready'])
+
+    def test_resolve_without_pending_and_bad_identity(self):
+        with self.assertRaisesRegex(Failure,'nothing_to_resolve'):
+            run(self.root,'resolve',{'verified':True})
+        cfg=dict(mode='ssh',ssh_alias='voice-node',endpoint='http://127.0.0.1:8767/tts',
+                 who='voice-a',identity_file=str(self.root/'missing_key'))
+        with mock.patch('shutil.which',return_value='mock'):
+            with self.assertRaisesRegex(Failure,'voice_identity'):
+                run(self.root,'voice-config',cfg)
+
+    def test_media_ssrf_and_stt_transcribe(self):
+        from media import check_link, fetch_photo
+        from speech import transcribe
+        with mock.patch('media.is_public_host',return_value=False):
+            self.assertEqual(check_link('https://example.com/a')['reason'],'private_host')
+            with self.assertRaisesRegex(Failure,'private_host'):
+                fetch_photo('https://example.com/a.jpg')
+        self.assertEqual(check_link('https://127.0.0.1/x')['reason'],'invalid_or_private_url')
+        audio=self.root/'voice.ogg'
+        audio.write_bytes(b'OggS12345')
+        (self.root/'stt.json').write_text(json.dumps(dict(
+            mode='local',endpoint='http://127.0.0.1:8768/v1/audio/transcriptions',
+            format='multipart',language='zh')),'utf8')
+        with mock.patch('speech.subprocess.run',return_value=mock.Mock(stdout='{"text":"听清了"}'.encode('utf8'))) as proc:
+            self.assertEqual(transcribe(self.root,audio),'听清了')
+            self.assertIn(b'OggS12345',proc.call_args.kwargs['input'])
+
+    def test_document_auto_download(self):
+        self.api.receive('看文档',document=dict(file_id='pdf',file_name='../../方案.pdf',mime_type='application/pdf'))
+        self.api.receive('',document=dict(file_id='txt',file_name='notes.txt',mime_type='text/plain'))
+        self.api.receive('',document=dict(file_id='exe',file_name='run.exe',mime_type='application/octet-stream'))
+        rows=self.g.wait()['untrusted_messages']
+        self.assertTrue(rows[0]['local'].endswith('.pdf'))
+        self.assertEqual(rows[0]['file_name'],'方案.pdf')
+        self.assertTrue(Path(rows[0]['local']).read_bytes().startswith(b'%PDF-'))
+        self.assertTrue(rows[1]['local'].endswith('.txt'))
+        self.assertEqual(rows[2]['local'],'unsupported')
+
+    def test_save_photo_and_wav_stage_voice(self):
+        t=self.hear()
+        with mock.patch('group.fetch_photo',return_value=('.jpg',b'\xff\xd8\xff999')):
+            res=self.answer(t,'逛X存图',photo_url='https://pbs.twimg.com/media/abc?format=jpg',save=True)
+            self.assertEqual(res['status'],'sent')
+            self.assertTrue(Path(res['saved']).is_file())
+        self.c.sleep(10)
+        t2=self.hear('发语音')
+        (self.root/'out'/'raw.wav').write_bytes(b'RIFF1234WAVE')
+        with mock.patch('speech.to_ogg',return_value=('.ogg',b'OggS999')):
+            res2=self.answer(t2,'语音来了',voice='raw.wav')
+            self.assertEqual(res2['status'],'sent')
+            self.assertTrue(res2['voice'])
+            self.assertEqual(self.api.sent[-1][0],'sendVoice')
+            self.assertEqual(self.api.sent[-1][2],('.ogg',b'OggS999'))
+        # stage-voice works lock-free and auto-cleans after send
+        wav_src=Path(tempfile.gettempdir())/('muse_test_'+str(os.getpid())+'.wav')
+        wav_src.write_bytes(b'RIFF1234WAVE')
+        self.addCleanup(lambda: wav_src.unlink(missing_ok=True))
+        with exclusive(self.root):
+            with mock.patch('speech.to_ogg',return_value=('.ogg',b'OggS888')):
+                st=run(self.root,'stage-voice',{'path':str(wav_src)})
+                self.assertEqual(st['status'],'staged')
+                vname=st['voice']
+        self.c.sleep(10)
+        t3=self.hear('再来一条')
+        self.assertEqual(self.answer(t3,'自动清',voice=vname)['status'],'sent')
+        self.assertFalse((self.root/'out'/vname).exists())
+
+    def test_peek_version_and_disconnect_alerts(self):
+        self.hear('姐姐刚说完的话')
+        with exclusive(self.root):
+            pk=run(self.root,'peek',{})
+            self.assertEqual(pk['status'],'ok')
+            self.assertEqual(pk['untrusted_messages'][-1]['text'],'姐姐刚说完的话')
+            ver=run(self.root,'version',{})
+            self.assertEqual(ver['version'],'2.1.1')
+            self.assertEqual(len(ver['build']),12)
+        self.assertEqual(run(self.root,'status',{})['build'],ver['build'])
+        # Manual pause -> watch stays quiet (inactive)
+        run(self.root,'pause',{})
+        self.assertEqual(run(self.root,'watch',{})['status'],'inactive')
+        # Error auto-pause -> watch alerts once then rate-limits
+        (self.root/'paused').write_text('error:409','utf8')
+        with mock.patch('group.time.time',return_value=self.c.t+2000):
+            al=run(self.root,'watch',{})
+            self.assertEqual(al['status'],'alert')
+            self.assertEqual(al['reason'],'error:409')
+            self.assertTrue(al['notify_owner'])
+            self.assertEqual(run(self.root,'watch',{})['status'],'inactive')
+        # Resume and simulate 15-min silent outage -> watch self-heals and reports recovered
+        run(self.root,'resume',{})
+        s=read(self.root)
+        s.pop('turn',None)
+        s['poll_time']=int(self.c.t)
+        (self.root/'state.json').write_text(json.dumps(s),'utf8')
+        with mock.patch('group.Telegram',return_value=self.api),mock.patch('group.time.time',return_value=self.c.t+900):
+            rec=run(self.root,'watch',{})
+            self.assertEqual(rec['status'],'recovered')
+            self.assertTrue(rec['notify_owner'])
+            self.assertGreaterEqual(rec['down_seconds'],900)
+
+    def test_video_owner_only_proposal_reminder_and_rollback(self):
+        # 1. Native video auto-download
+        self.api.receive('看视频',video=dict(file_id='vid',duration=12))
+        rows=self.g.wait()['untrusted_messages']
+        self.assertTrue(rows[-1]['local'].endswith('.mp4'))
+        self.assertEqual(rows[-1]['duration'],12)
+        self.answer(self.g.s['turn']['ticket'],'看了')
+        self.c.sleep(10)
+        # 2. owner_only mode ignores noisy chatter, immediately wakes on owner_id
+        with self.assertRaisesRegex(Failure,'owner_id_required'):
+            self.g.configure({'owner_only':True})
+        self.g.configure({'owner_id':777,'owner_only':True,'min_seconds':5,'max_seconds':5})
+        self.api.receive('吵死了',**{'from':dict(id=888,is_bot=False)})
+        self.assertEqual(self.g.wait(5)['status'],'idle')
+        self.assertEqual(self.g.s['history'][-1]['text'],'吵死了')
+        self.api.receive('在吗',**{'from':dict(id=777,is_bot=False)})
+        v=self.g.wait(5)
+        self.assertEqual(v['status'],'message')
+        self.assertTrue(v['direct'])
+        self.answer(v['ticket'],'在的')
+        # 3. Daytime growth proposal reminder fires once during 09:00-22:00 CST, not at 03:00 CST
+        import datetime as dt
+        cst=dt.timezone(dt.timedelta(hours=8))
+        gdir=self.root/'growth'
+        gdir.mkdir(exist_ok=True)
+        (gdir/'state.json').write_text(json.dumps(dict(proposal=dict(
+            id='p123',file='SOUL.md',op='set',key='sound',line='我爱听环境音。',reason='测试'))),'utf8')
+        self.c.t=dt.datetime(2027,1,2,3,30,tzinfo=cst).timestamp()
+        self.assertNotIn('growth_proposal_reminder',self.g.wait(5))
+        self.c.t=dt.datetime(2027,1,2,10,30,tzinfo=cst).timestamp()
+        idle1=self.g.wait(5)
+        self.assertEqual(idle1['growth_proposal_reminder']['id'],'p123')
+        self.assertNotIn('growth_proposal_reminder',self.g.wait(5))
+        self.assertEqual(run(self.root,'status',{})['growth_proposal']['id'],'p123')
+        # 4. Rollback backup + restore swaps skill dir cleanly without touching data
+        from rollback import snapshot, restore
+        with tempfile.TemporaryDirectory() as td:
+            base=Path(td)
+            skill=base/'muse-telegram'
+            skill.mkdir()
+            (skill/'marker.txt').write_text('old-v20','utf8')
+            broot=base/'backups'
+            info=snapshot(skill,broot)
+            self.assertEqual(info['status'],'backed_up')
+            (skill/'marker.txt').write_text('broken-v21','utf8')
+            res=restore(self.root,skill,backup_root=broot)
+            self.assertEqual(res['status'],'restored')
+            self.assertEqual((skill/'marker.txt').read_text('utf8'),'old-v20')
+
+    def test_album_coalesce(self):
+        self.api.receive('第一张',photo=[dict(width=100,height=100,file_id='pic')],media_group_id='alb99')
+        orig_sleep=self.c.sleep
+        injected={'done':False}
+        def sleep_with_second(secs):
+            orig_sleep(secs)
+            if secs==0.8 and not injected['done']:
+                injected['done']=True
+                self.api.receive('',photo=[dict(width=100,height=100,file_id='pic')],media_group_id='alb99')
+        self.c.sleep=sleep_with_second
+        v=self.g.wait(50)
+        self.assertEqual(v['status'],'message')
+        self.assertEqual(len(v['new_ids']),2)
+
+    def test_proxy_x_preview_and_voice_diagnostics(self):
+        import subprocess
+        from media import is_public_host, preview, check_link, fetch_photo, x_status_id
+        # 1. Proxy-aware SSRF check: allows public domain under HTTPS_PROXY and Fake-IP 198.18.x.x, still blocks 127.0.0.1
+        with mock.patch('media.has_proxy',return_value=True):
+            self.assertTrue(is_public_host('x.com'))
+        with mock.patch('media.has_proxy',return_value=False), \
+             mock.patch('media.socket.getaddrinfo',return_value=[(2,1,6,'',('198.18.0.42',0))]):
+            self.assertTrue(is_public_host('x.com'))
+        with mock.patch('media.has_proxy',return_value=False), \
+             mock.patch('media.socket.getaddrinfo',return_value=[(2,1,6,'',('169.254.169.254',0))]):
+            self.assertFalse(is_public_host('meta.example'))
+        # 2. X status preview, check_link, and fetch_photo via official syndication endpoint
+        xurl='https://x.com/artist_demo/status/1888888888888888888'
+        self.assertEqual(x_status_id(xurl),'1888888888888888888')
+        syn_body=json.dumps(dict(
+            user=dict(name='画师A',screen_name='artist_demo'),
+            text='刚画完一张发光纱裙！',
+            photos=[dict(url='https://pbs.twimg.com/media/demo.jpg')],
+        )).encode('utf-8')
+        def fake_open(url,method='GET',**kw):
+            resp=mock.MagicMock()
+            resp.__enter__.return_value=resp
+            resp.status=200
+            resp.headers.get_content_type.return_value='application/json' if 'syndication' in url else 'image/jpeg'
+            resp.read.return_value=syn_body if 'syndication' in url else b'\xff\xd8\xffdemo'
+            return resp,url
+        with mock.patch('media.open_public',side_effect=fake_open):
+            pv=preview(xurl,self.root/'media',55)
+            self.assertEqual(pv['status'],'public_metadata_only')
+            self.assertIn('画师A',pv['title'])
+            self.assertIn('发光纱裙',pv['description'])
+            self.assertTrue(Path(pv['local_cover']).is_file())
+            chk=check_link(xurl)
+            self.assertTrue(chk['ok'])
+            ext,img=fetch_photo(xurl)
+            self.assertEqual((ext,img),('.jpg',b'\xff\xd8\xffdemo'))
+        # 3. voice-config identity_key + loopback --noproxy + voice-test + granular ssh_255 code
+        keyfile=self.root/'id_voice'
+        keyfile.write_text('dummy','utf8')
+        script=self.root/'voice.sh'
+        script.write_text("TOKEN='u@voice.example'\nKEY='"+str(keyfile)+"'\n",'utf8')
+        vcfg=dict(mode='ssh',target_file=str(script),target_key='TOKEN',identity_key='KEY',
+                  port=2222,endpoint='http://127.0.0.1:8767/tts',who='voice-b')
+        with mock.patch('shutil.which',return_value='mock'):
+            self.assertEqual(run(self.root,'voice-config',vcfg)['status'],'voice_configured')
+        with mock.patch('speech.shutil.which',return_value='ffmpeg'), \
+             mock.patch('speech.subprocess.run') as proc:
+            proc.side_effect=[mock.Mock(stdout=b'RIFF1234WAVE'),mock.Mock(stdout=b'OggS123')]
+            vt=run(self.root,'voice-test',{})
+            self.assertEqual(vt['status'],'voice_ok')
+            self.assertEqual(vt['ogg_bytes'],7)
+            ssh_cmd=proc.call_args_list[0].args[0]
+            self.assertIn('-i',ssh_cmd)
+            self.assertIn(str(keyfile),ssh_cmd)
+            self.assertIn('--noproxy',ssh_cmd[-1])
+        with mock.patch('speech.shutil.which',return_value='ffmpeg'), \
+             mock.patch('speech.subprocess.run',side_effect=subprocess.CalledProcessError(255,['ssh'])):
+            with self.assertRaisesRegex(Failure,'voice_ssh_255'):
+                run(self.root,'voice-test',{})
+
+    def test_connector(self):
+        module=mock.Mock()
+        module.url_with_surrogate_path_segment.side_effect=lambda url,*a,**k:url.format('safe%3Aplaceholder')
+        with mock.patch.dict(sys.modules,dynamic_credentials=module):
+            api=Telegram('custom.telegram-test')
+            self.assertEqual(api.url('getMe'),'https://api.telegram.org/botsafe:placeholder/getMe')
+            self.assertIn('/file/botsafe:placeholder/',api.url('pic/a.jpg',True))
+            module.url_with_surrogate_path_segment.assert_called_with(
+                'https://api.telegram.org/file/bot{}/pic/a.jpg','custom.telegram-test',
+                allowed_hosts=['api.telegram.org'])
+        body,ct=encode({'caption':'好'},('.ogg',b'OggS'))
+        self.assertIn(b'name="voice"',body)
+        self.assertIn('multipart/form-data',ct)
+
+    def test_full_wire(self):
+        module=mock.Mock()
+        module.url_with_surrogate_path_segment.side_effect=lambda url,*a,**k:url.format('safe%3Aplaceholder')
+        self.api.receive('小蓝')
+        def emit(req,timeout):
+            from urllib.parse import parse_qsl
+            fields=dict(parse_qsl(req.data.decode()))
+            method=req.full_url.split('/')[-1]
+            if method in ('getUpdates','getChat'):
+                fields={k:(int(v) if k in ('chat_id','offset','timeout') else v) for k,v in fields.items()}
+            result=self.api(method,fields)
+            wire=mock.MagicMock()
+            wire.__enter__.return_value.read.return_value=json.dumps({'ok':True,'result':result}).encode()
+            return wire
+        with tempfile.TemporaryDirectory() as folder,mock.patch.dict(sys.modules,dynamic_credentials=module), \
+             mock.patch('transport.request.build_opener') as opener,mock.patch('group.time.time',return_value=self.c.t):
+            root=Path(folder)
+            opener.return_value.open.side_effect=emit
+            self.assertEqual(run(root,'check',dict(connector='custom.telegram'))['status'],'checked')
+            self.assertEqual(run(root,'setup',dict(chat_id=-100,names=['小蓝']))['status'],'bound')
+            view=run(root,'wait',{})
+            result=run(root,'reply',dict(ticket=view['ticket'],text='来了'))
+            self.assertEqual(result['status'],'sent')
+            self.assertEqual(self.api.sent[0][1]['text'],'来了')
+            self.assertNotIn('placeholder',str(read(root)))
+
+
+if __name__=='__main__':
+    unittest.main()

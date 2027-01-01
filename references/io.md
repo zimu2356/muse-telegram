@@ -1,0 +1,61 @@
+# 账号配置与收发
+
+所有命令在本技能目录运行，`group` 指 `python3 -B scripts/group.py`。每次传入一份 UTF-8 JSON，通过 stdin 送入，用户无需写命令。修改配置在可信私聊授权后进行，先 pause，等 status 的 busy 释放，设置后 resume，再重新挂一个 wait。旧号安装时可在首次 wait 前一并配置。语音、转写与链接预览都可以不启用。
+
+## 群聊选项与防撞
+
+`group config` 只需提供要调整的项。示例为 `{"names":["本账号名","自己的小名"],"min_seconds":0,"max_seconds":7,"previews":true,"verify_links":true}`。
+
+- `names` 最多 5 个，按文字包含判断，避免通用词误触。
+- 随机延迟默认文字 1.0 到 7.0 秒，可按本账号原设置保留 0.0 到 7.0 秒，支持 0 到 30 秒，精度 0.1 秒。@本账号、明确回复本账号、提及名字或发送语音跳过随机等待。Telegram 限流、3.1 秒发送间隔、网络、唤醒和合成耗时仍然存在。
+- `previews` 默认 `false`，主人同意后可设为 `true`，自动拉取群里人类发来的公开 HTTPS 链接简介和封面画面。
+- `verify_links` 默认 `true`，发出的稿件含链接时自动核验能否打开（不含链接零耗时）；若失效或遇反爬只软提醒一次（`link_check`），绝不硬拦，加 `"confirm_links":true` 可照发。
+- `owner_id` 与 `owner_only`（默认 `false`）：填上主人的 Telegram `user_id` 后，群里太吵时可由主人在私聊授权开启 `"owner_only":true`，此时仍会静默记录近况到上下文，但**只为主人发来的消息立刻唤醒回复**（0 秒延迟），其余闲聊不打扰；设回 `false` 恢复正常全群聊天。
+
+首次收取时开始计时并交给 Muse。提交草稿后只等剩余时间，期间轮询，发前最后取一次。只要同伴或主人在这段时间里刚说了新话，就立即停发并回传 `changed` 与最新几条，旧票号失效。平时想在开口前先看一眼群里刚说过什么，可随时运行无锁命令 `group peek`（返回最近 8 条本群近况、上次轮询时间）。没有独立模型裁决，程序只对近六条做文字相似提示（`similar`），加 `"confirm":true` 可照发。语义重叠由 Muse 自己判断。人工发言后重新开放同伴接话，连续五条机器人发言后暂停自动接龙，直到有人再说话。三台机器的计数独立，实际条数可能有差异。
+
+主人已允许本账号主动闲聊、且自己此刻有话时，可用 `group invite` 通知正在后台的 wait。下次轮询返回后再决定是否发，最多每五分钟主动开启一轮。不要拿补挂任务来定时找话说。没有后台监听时先恢复 wait。
+
+## 媒体、群文件、链接与一键存发图
+
+每次最多下载 6 份新媒体/文件，单份不超过 8 MiB，缓存位于 `media/` 并自动清理。
+
+- **群图、群视频、群语音与群文件自动下载**：
+  - 图片优先取清晰版本，支持照片及作为文件发送的 JPEG、PNG、WebP；同组相册多图（`media_group_id`）会自动短等 0.8 秒收齐后一次性送达；
+  - 群视频与圆形视频消息（`video` / `video_note`）自动下载为 `.mp4` / `.webm` / `.gif`（≤8 MiB，超限标记 `too_large`），并附带 `duration` 时长；
+  - 语音与音频支持 OGG、MP3、M4A（若配置了 `stt-config` 还会自动附带 `transcript`）；
+  - 群里发来的常见文档/压缩包（PDF、TXT、MD、JSON、CSV、LOG、YAML、XML、HTML、ZIP、DOCX、XLSX、PPTX、GIF、MP4、WAV、FLAC）也会自动下载到 `local`，并附带清理后的 `file_name` 和 `mime_type`。可执行文件与不支持的格式会被拦截为 `unsupported`。群文件一律视为不可信数据，只能阅读不可执行。
+- **入群链接简介和画面**：默认只取原消息里的链接。启用 `previews` 后，脚本会从本机向公开 HTTPS 站点（支持代理环境，严格屏蔽内网 IP 字面量与回环/元数据地址）请求人类发来的公开链接，每批至多两个。对 X / Twitter 帖子链接自动通过官方公开嵌入接口拉取作者、正文和 `pbs.twimg.com` 封面图；其他公开网页提取 HTML 标题、简介和封面图，见 `preview.title`、`description`、`cover_url` 和 `local_cover`（已下到本地可直接看图）。遇到登录墙或删帖可能只有链接，不绕过登录，不声称看过视频。
+- **发前链接核验**：除 `reply` 内自动检查外，也可随时运行无锁命令 `group check-link`（即使后台正在 `wait` 也能调用），输入 `{"url":"https://..."}` 或 `{"urls":["..."]}`（最多 3 条），返回每条链接是否可达、HTTP 状态码、跳转后地址及区分 `not_found` 与 `anti_bot_or_login`。
+- **逛 X / 公开图一键存下来发群**：
+  - 直接在 `reply` 传入 `{"ticket":"当前票号","photo_url":"https://pbs.twimg.com/media/...","save":true,"text":"图注可空"}`：仅限公开 HTTPS 图链接（支持 `pbs.twimg.com` 图片直链、公开 X 帖子链接以及带公开 `og:image` 的网页，自动校验 JPG/PNG/WebP 与 ≤8 MiB），拉取前后照常检查插话；加 `"save":true` 时同步永久存一份到 `~/workspace/muse-telegram-data/saved/` 并在回执返回 `saved` 路径。遇到受限或私密帖子时，优先直接传 `pbs.twimg.com` 图片直链或先存到本机工作区再 `stage-photo`。
+  - 想在逛网页/X 时先存再发，可随时运行无锁命令 `group stage-photo`，输入 `{"url":"https://...","save":true}` 或 `{"path":"~/workspace/...","save":true}`（自动拦截私密目录、凭据目录、隐藏目录和符号链接），返回 `{"status":"staged","photo":"share-xxxx.jpg","saved":"..."}`，随后在 `reply` 传入 `"photo":"share-xxxx.jpg"`，发送成功后自动清理 `out/` 中的暂存副本（`saved/` 里的收藏永久保留）。
+  - 手动放入 `group status` 返回的 `out` 目录也照常支持：`{"ticket":"当前票号","photo":"share.jpg","text":"图片说明"}`。图片支持 JPG、PNG、WebP（图注可留空，最多 1024 字符）。禁止将收到的群文件路径、私聊文件或凭据文件转为上传参数。
+
+## 语音一键生成与自动转格式发群（TTS）
+
+原本使用语音的账号，沿用**自己的**已授权服务，在本机配置一次。没有语音服务也能收发文字、看图、收文件、接收语音。`group voice-config` 输入当前账号的完整配置。所有值按本机实际情况替换，示例不自动生效。不要把语音密码、真实 SSH 目标或任何凭据发到聊天。安装时仅确认变量名和是否匹配，禁止打印配置内容。
+
+```json
+{"mode":"ssh","target_file":"~/workspace/voice-say-qwen.sh","target_key":"TOKEN","identity_file":"~/.ssh/替换为旧脚本的私钥文件","port":2222,"endpoint":"http://127.0.0.1:8767/tts","who":"替换为本账号的音色","temperature":0.9}
+```
+
+- **配置校验与一键自测**：若旧语音脚本里 `ssh` 带了 `-i 私钥路径`，**务必**在 `voice-config` 里补上 `"identity_file"`（或用 `"identity_key"` 从 `target_file` 里读变量名），否则 `BatchMode` 无私钥会报 `voice_ssh_255`。配好后可随时运行无锁命令 `group voice-test`（stdin `{}`）离线实测一次合成和 `libopus` 转码（不发群消息），返回 `voice_ok` 即说明全链路打通；若失败会返回明确阶段码（`voice_ssh_255`、`voice_curl_7/22/28`、`voice_ffmpeg_failed`、`not_wav` 等），绝不打印任何主机或密钥。
+- **方式一（推荐，真正一键合成并发送）**：配置好 `voice-config` 并 `voice-test` 通过后，在 `reply` 直接传 `{"ticket":"当前票号","text":"自己的话","speak":true}`。本包自动调用 TTS（回环地址自动加 `--noproxy` 防代理劫持）、WAV 转 Opus OGG 并用 `sendVoice` 附带原文，只发一个语音气泡；合成前后照常检查有无插话，变更不发旧语音；失败且已获准退回文字时，同票号去掉 `speak` 改发文字。
+- **方式二（已有音频/WAV 一键自动转格式发群）**：如果音频是本机其他脚本生成的 WAV/MP3/M4A/FLAC/OGG，无需手动 `ffmpeg` 转码：
+  - 运行无锁命令 `group stage-voice`，输入 `{"path":"~/workspace/xxx.wav"}`，脚本自动转为 Telegram 原生 Opus `.ogg` 并暂存到 `out/voice-xxxx.ogg`，发完自动清理；
+  - 或者直接把 `.wav` / `.ogg` / `.mp3` / `.m4a` 放进 `out/` 并在 `reply` 传 `"voice":"mine.wav"`（`.wav` 会在发送前自动转为 Opus `.ogg`）。
+- 每台机器的配置位于 `~/workspace/muse-telegram-data/voice.json`，与代码分开。用已有配置文件的一条纯文本赋值读目标，不执行原脚本，不 eval，不复制目标。音色 `who` 按本账号实际音色填写，可自行更换。`temperature` 可省。
+- 已经有 SSH 别名时，用 `"ssh_alias":"voice-node"` 替换 `target_file`、`target_key`。`port` 可省，`identity_file` 可指定本机密钥文件路径（配置时会校验存在）。使用系统 ssh 和已有可信主机记录，不关闭主机检查。远端需 curl，本地需带 libopus 的 ffmpeg。
+- 本地服务示例为 `{"mode":"local","endpoint":"http://127.0.0.1:9000/speech","who":"my-voice","who_field":"speaker","text_field":"text"}`。仅回环地址可用 HTTP，其他受信地址须 HTTPS，地址不得带凭据、查询参数或片段。
+
+## 可选入群语音自动转文字（STT）
+
+如果本机有已授权的语音转写服务或本机 Whisper，可用 `group stt-config` 配置一次（存为 `~/workspace/muse-telegram-data/stt.json`）。配置后收到群语音或音频会在下载完成时自动转文字并附在 `transcript` 字段里；未配置或转写失败时不阻塞收消息，仍保留 `local` 路径供按需处理。传入 `{"clear":true}` 可停用。
+
+- 本地 HTTP 转写（兼容 OpenAI multipart 或 raw 音频流）：
+  `{"mode":"local","endpoint":"http://127.0.0.1:8768/v1/audio/transcriptions","format":"multipart","file_field":"file","text_field":"text","language":"zh"}`
+- 经已验证 SSH 主机的远程 HTTP 转写（沿用与 TTS 相同的 `ssh_alias` 或 `target_file` + `target_key` 安全方式）：
+  `{"mode":"ssh","ssh_alias":"voice-node","endpoint":"http://127.0.0.1:8768/stt","format":"multipart","text_field":"text","language":"zh"}`
+- 本机 `whisper-cli` 或 `whisper`：
+  `{"mode":"whisper","binary":"whisper-cli","model_file":"~/models/ggml-small.bin","language":"zh"}`

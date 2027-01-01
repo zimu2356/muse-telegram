@@ -1,0 +1,534 @@
+"""Small inbound cache, safe public link previews/checks, X/Twitter embeds, and public photo fetch."""
+import concurrent.futures
+from html.parser import HTMLParser
+import ipaddress
+import json
+import math
+from pathlib import Path
+import re
+import socket
+import time
+from urllib import error, request, parse
+from transport import Failure, NoRedirect
+
+MB = 1024 * 1024
+LIMIT = 8 * MB
+DOC_EXTS = {'.pdf', '.txt', '.md', '.json', '.csv', '.log', '.yaml', '.yml', '.xml',
+            '.html', '.htm', '.zip', '.docx', '.xlsx', '.pptx', '.gif', '.mp4', '.wav', '.flac'}
+HOSTS = {'www.douyin.com', 'v.douyin.com', 'www.iesdouyin.com', 'm.douyin.com',
+         'www.bilibili.com', 'm.bilibili.com', 'b23.tv', 'www.tiktok.com', 'vm.tiktok.com',
+         'www.xiaohongshu.com', 'xhslink.com', 'www.youtube.com', 'youtu.be',
+         'x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'}
+URL_RE = re.compile(r'https?://[^\s，。！？、<>“”"\'\)\]\}>]+')
+X_STATUS_RE = re.compile(
+    r'^https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/(?:i/(?:web/)?|[A-Za-z0-9_]{1,30}/)status/(\d{5,25})(?:[/?#].*)?$',
+    re.I,
+)
+PRIVATE_SUFFIXES = ('.local', '.internal', '.lan', '.home', '.arpa', '.localhost')
+PROXY_RANGES = (
+    ipaddress.ip_network('198.18.0.0/15'),  # RFC 2544 / transparent proxy Fake-IP
+    ipaddress.ip_network('100.64.0.0/10'),  # RFC 6598 / CGNAT & cloud egress
+)
+USER_AGENT = 'Mozilla/5.0 (compatible; MuseTelegram/2.1.1)'
+
+
+def safe_url(url, allow_http=False):
+    try:
+        if not isinstance(url, str) or len(url) > 1800 or re.search(r'[\s\\\x00-\x1f]', url):
+            return False
+        loc = parse.urlsplit(url)
+        schemes = ('https', 'http') if allow_http else ('https',)
+        if loc.scheme not in schemes or loc.username or loc.password:
+            return False
+        host = (loc.hostname or '').rstrip('.').lower()
+        if (not host or '.' not in host or host == 'localhost'
+                or any(host.endswith(suf) for suf in PRIVATE_SUFFIXES)
+                or not re.fullmatch(r'[a-z0-9.-]{3,253}', host)):
+            return False
+        try:
+            ipaddress.ip_address(host)
+            return False
+        except ValueError:
+            pass
+        port = loc.port
+        if port is not None and port not in ((80, 443) if allow_http else (443,)):
+            return False
+        return True
+    except ValueError:
+        return False
+
+
+def has_proxy():
+    proxies = request.getproxies()
+    return bool(proxies.get('https') or proxies.get('http') or proxies.get('all'))
+
+
+def is_public_host(host):
+    if has_proxy():
+        return True
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        if not infos:
+            return False
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_global:
+                continue
+            if any(ip in net for net in PROXY_RANGES):
+                continue
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def extract_urls(text, limit=3):
+    seen, out = set(), []
+    for raw in URL_RE.findall(text or ''):
+        url = raw.rstrip('.,;:!?。，；：！？')
+        if url and url not in seen:
+            seen.add(url)
+            out.append(url)
+            if len(out) >= limit:
+                break
+    return out
+
+
+class Metadata(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.info = {}
+        self.title = False
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == 'title':
+            self.title = True
+        if tag != 'meta':
+            return
+        name = str(attrs.get('property') or attrs.get('name')).lower()
+        key = {'og:title': 'title', 'twitter:title': 'title',
+               'og:description': 'description', 'twitter:description': 'description', 'description': 'description',
+               'og:image': 'cover_url', 'twitter:image': 'cover_url', 'twitter:image:src': 'cover_url'}.get(name)
+        value = (attrs.get('content') or '').strip()
+        if not key or not value:
+            return
+        if key == 'cover_url' and len(value) > 1600:
+            return
+        if key == 'cover_url':
+            self.info.setdefault(key, value[:1600])
+        else:
+            self.info[key] = value[:350]
+
+    def handle_endtag(self, tag):
+        if tag == 'title':
+            self.title = False
+
+    def handle_data(self, data):
+        if self.title and data.strip():
+            self.info.setdefault('title', data.strip()[:240])
+
+
+class PlainText(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+
+    def handle_data(self, data):
+        t = data.strip()
+        if t:
+            self.parts.append(t)
+
+
+def open_public(url, method='GET', timeout=5, allow_http=False, max_redirects=4, accept=None):
+    opener = request.build_opener(NoRedirect())
+    current = url
+    for _ in range(max_redirects + 1):
+        if not safe_url(current, allow_http=allow_http):
+            raise Failure('unsafe_url')
+        host = (parse.urlsplit(current).hostname or '').rstrip('.').lower()
+        if not is_public_host(host):
+            raise Failure('private_host')
+        quoted = parse.quote(current, safe=':/?=&%+-_.~#')
+        req = request.Request(quoted, method=method, headers={
+            'User-Agent': USER_AGENT,
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+            'Accept': accept or 'text/html,application/xhtml+xml,image/*,*/*;q=0.8',
+        })
+        try:
+            resp = opener.open(req, timeout=timeout)
+            return resp, current
+        except error.HTTPError as ex:
+            if ex.code in (301, 302, 303, 307, 308):
+                loc = ex.headers.get('Location', '')
+                ex.close()
+                if not loc:
+                    raise
+                current = parse.urljoin(current, loc)
+                continue
+            raise
+    raise Failure('too_many_redirects')
+
+
+def x_status_id(url):
+    m = X_STATUS_RE.match((url or '').strip())
+    return m.group(1) if m else None
+
+
+def x_token(tweet_id):
+    chars = '0123456789abcdefghijklmnopqrstuvwxyz'
+    val = (int(tweet_id) / 1e15) * math.pi
+    iv = int(val)
+    frac = val - iv
+    digits = []
+    while iv > 0:
+        digits.append(chars[iv % 36])
+        iv //= 36
+    digits.reverse()
+    out = ''.join(digits)
+    for _ in range(10):
+        frac *= 36
+        d = int(frac)
+        out += chars[d]
+        frac -= d
+    return re.sub(r'[0.]', '', out) or '1'
+
+
+def x_preview(url, folder=None, mid=None):
+    tid = x_status_id(url)
+    if not tid:
+        return None
+    # 1. Official X syndication endpoint (returns author, text, and pbs.twimg.com media)
+    try:
+        syn_url = 'https://cdn.syndication.twimg.com/tweet-result?id=%s&lang=zh&token=%s' % (tid, x_token(tid))
+        resp, _ = open_public(syn_url, timeout=5, allow_http=False, max_redirects=2, accept='application/json')
+        with resp:
+            data = json.loads(resp.read(262144).decode('utf-8', 'replace'))
+        if isinstance(data, dict) and (data.get('text') or data.get('user')):
+            user = data.get('user') or {}
+            name = (user.get('name') or '').strip()
+            handle = (user.get('screen_name') or '').strip()
+            title = ('%s (@%s)' % (name, handle)).strip() if (name and handle) else (name or ('@' + handle if handle else 'X'))
+            info = {'title': title[:240]}
+            text = (data.get('text') or '').strip()
+            if text:
+                info['description'] = text[:350]
+            img = ''
+            photos = data.get('photos') or []
+            if photos and isinstance(photos[0], dict) and photos[0].get('url'):
+                img = photos[0]['url']
+            else:
+                for item in (data.get('mediaDetails') or []):
+                    if isinstance(item, dict) and item.get('media_url_https'):
+                        img = item['media_url_https']
+                        break
+            if img.startswith('https://') and len(img) <= 1600:
+                info['cover_url'] = img
+                cover(info, folder, mid)
+            return {'status': 'public_metadata_only', 'final_url': url, **info}
+    except Exception:
+        pass
+    # 2. Official X oEmbed fallback (returns author and tweet text)
+    try:
+        oem_url = 'https://publish.x.com/oembed?url=%s&omit_script=true' % parse.quote(url, safe='')
+        resp, _ = open_public(oem_url, timeout=5, allow_http=False, max_redirects=2, accept='application/json')
+        with resp:
+            data = json.loads(resp.read(131072).decode('utf-8', 'replace'))
+        if isinstance(data, dict) and (data.get('author_name') or data.get('html')):
+            info = {'title': str(data.get('author_name') or 'X')[:240]}
+            if data.get('html'):
+                pt = PlainText()
+                pt.feed(str(data['html']))
+                body = ' '.join(pt.parts).strip()
+                if body:
+                    info['description'] = body[:350]
+            return {'status': 'public_metadata_only', 'final_url': url, **info}
+    except Exception:
+        pass
+    return None
+
+
+def cover(info, folder, mid):
+    url = info.get('cover_url', '')
+    if not url or folder is None:
+        return
+    try:
+        resp, _ = open_public(url, timeout=5, allow_http=False, max_redirects=2)
+        with resp:
+            data = resp.read(2097153)
+        ext = extension(data)
+        if ext in ('.jpg', '.png', '.webp') and len(data) <= 2097152:
+            dest = folder / ('in-cover-' + str(int(mid)) + ext)
+            tmp = dest.with_suffix('.part')
+            tmp.write_bytes(data)
+            tmp.replace(dest)
+            info['local_cover'] = str(dest)
+    except Exception:
+        pass
+
+
+def preview(url, folder=None, mid=None):
+    # Only opt-in public sites. No cookies, private hosts, embedded resources or JS.
+    if not safe_url(url):
+        return {'status': 'link_only'}
+    if x_status_id(url):
+        xp = x_preview(url, folder, mid)
+        if xp:
+            return xp
+    try:
+        resp, final_url = open_public(url, timeout=5, allow_http=False, max_redirects=4)
+        with resp:
+            if resp.headers.get_content_type() != 'text/html':
+                return {'status': 'non_html', 'final_url': final_url}
+            p = Metadata()
+            p.feed(resp.read(256 * 1024).decode('utf-8', 'replace'))
+            if p.info.get('cover_url'):
+                c = parse.urljoin(final_url, p.info['cover_url'])
+                if c.startswith('https://') and len(c) <= 1600:
+                    p.info['cover_url'] = c
+                else:
+                    p.info.pop('cover_url', None)
+            if p.info:
+                cover(p.info, folder, mid)
+                return {'status': 'public_metadata_only', 'final_url': final_url, **p.info}
+    except Exception:
+        pass
+    return {'status': 'unavailable'}
+
+
+def check_link(url):
+    if not safe_url(url, allow_http=True):
+        return {'url': url, 'ok': False, 'reason': 'invalid_or_private_url'}
+    if x_status_id(url):
+        xp = x_preview(url)
+        if xp:
+            res = {'url': url, 'ok': True, 'http_status': 200, 'final_url': url, 'reason': 'ok'}
+            if xp.get('title'):
+                res['title'] = xp['title']
+            return res
+    for method in ('HEAD', 'GET'):
+        try:
+            resp, final_url = open_public(url, method=method, timeout=5, allow_http=True, max_redirects=4)
+            with resp:
+                code = getattr(resp, 'status', 200)
+                info = {'url': url, 'ok': True, 'http_status': code, 'final_url': final_url, 'reason': 'ok'}
+                if method == 'GET' and resp.headers.get_content_type() == 'text/html':
+                    p = Metadata()
+                    p.feed(resp.read(65536).decode('utf-8', 'replace'))
+                    if p.info.get('title'):
+                        info['title'] = p.info['title']
+                return info
+        except error.HTTPError as ex:
+            code = ex.code
+            ex.close()
+            if method == 'HEAD' and code in (400, 403, 405, 501):
+                continue
+            if code in (404, 410):
+                reason = 'not_found'
+            elif code in (401, 403, 412, 418, 429):
+                reason = 'anti_bot_or_login'
+            elif 500 <= code < 600:
+                reason = 'server_error'
+            else:
+                reason = 'http_error'
+            return {'url': url, 'ok': False, 'http_status': code, 'reason': reason}
+        except Failure as ex:
+            return {'url': url, 'ok': False, 'reason': str(ex.code)}
+        except Exception:
+            return {'url': url, 'ok': False, 'reason': 'unreachable'}
+    return {'url': url, 'ok': False, 'reason': 'unreachable'}
+
+
+def check_links(urls):
+    unique = []
+    for u in urls:
+        if isinstance(u, str) and u.strip() and u.strip() not in unique:
+            unique.append(u.strip())
+        if len(unique) >= 3:
+            break
+    if not unique:
+        return []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(unique))) as pool:
+        return list(pool.map(check_link, unique))
+
+
+def fetch_photo(url):
+    if not safe_url(url, allow_http=False):
+        raise Failure('photo_url_invalid')
+    if x_status_id(url):
+        xp = x_preview(url)
+        if xp and xp.get('cover_url'):
+            url = xp['cover_url']
+    try:
+        resp, final_url = open_public(url, method='GET', timeout=8, allow_http=False, max_redirects=4)
+        with resp:
+            ct = resp.headers.get_content_type()
+            data = resp.read(LIMIT + 1)
+    except Failure:
+        raise
+    except Exception:
+        raise Failure('photo_fetch_failed') from None
+    ext = extension(data) if data and len(data) <= LIMIT else ''
+    if ext not in ('.jpg', '.png', '.webp') and ct == 'text/html' and data:
+        p = Metadata()
+        p.feed(data[:262144].decode('utf-8', 'replace'))
+        img_url = parse.urljoin(final_url, p.info.get('cover_url', '')) if p.info.get('cover_url') else ''
+        if not safe_url(img_url, allow_http=False):
+            raise Failure('photo_format')
+        try:
+            resp2, _ = open_public(img_url, method='GET', timeout=8, allow_http=False, max_redirects=3)
+            with resp2:
+                data = resp2.read(LIMIT + 1)
+        except Failure:
+            raise
+        except Exception:
+            raise Failure('photo_fetch_failed') from None
+        ext = extension(data) if data and len(data) <= LIMIT else ''
+    if not data or len(data) > LIMIT:
+        raise Failure('photo_size')
+    if ext not in ('.jpg', '.png', '.webp'):
+        raise Failure('photo_format')
+    return ext, data
+
+
+def clean_filename(name):
+    if not isinstance(name, str):
+        return ''
+    base = Path(name.replace('\\', '/')).name
+    base = re.sub(r'[\x00-\x1f\x7f]', '', base).strip()
+    return base[:80]
+
+
+def doc_extension(data, file_name=''):
+    ext = extension(data)
+    if ext in ('.jpg', '.png', '.webp', '.ogg', '.mp3', '.m4a', '.wav', '.flac'):
+        return ext
+    if data.startswith(b'%PDF-'):
+        return '.pdf'
+    if data.startswith((b'GIF87a', b'GIF89a')):
+        return '.gif'
+    hint = Path(clean_filename(file_name)).suffix.lower()
+    if data.startswith(b'PK\x03\x04'):
+        return hint if hint in ('.zip', '.docx', '.xlsx', '.pptx') else '.zip'
+    if data[4:8] == b'ftyp':
+        return '.mp4' if hint == '.mp4' else '.m4a'
+    if hint in ('.txt', '.md', '.json', '.csv', '.log', '.yaml', '.yml', '.xml', '.html', '.htm'):
+        if b'\x00' not in data:
+            try:
+                data.decode('utf-8')
+                return hint
+            except UnicodeDecodeError:
+                pass
+    return ''
+
+
+def attachment(m):
+    if m.get('photo'):
+        items = [x for x in m['photo'] if x.get('file_size', 0) <= LIMIT]
+        return 'photo', max(items or m['photo'], key=lambda x: x['width'] * x['height'])
+    for key in ('voice', 'audio', 'video', 'video_note', 'document'):
+        item = m.get(key, {})
+        if item:
+            if key == 'video_note':
+                return 'video', item
+            if key == 'document':
+                if item.get('mime_type') in ('image/jpeg', 'image/png', 'image/webp'):
+                    return 'photo', item
+                return 'document', item
+            return key, item
+
+
+def extension(data):
+    if data.startswith(b'\xff\xd8\xff'): return '.jpg'
+    if data.startswith(b'\x89PNG\r\n\x1a\n'): return '.png'
+    if data.startswith(b'RIFF') and data[8:12] == b'WEBP': return '.webp'
+    if data.startswith(b'RIFF') and data[8:12] == b'WAVE': return '.wav'
+    if data.startswith(b'OggS'): return '.ogg'
+    if data.startswith(b'fLaC'): return '.flac'
+    if data.startswith(b'\x1a\x45\xdf\xa3'): return '.webm'
+    if data.startswith((b'GIF87a', b'GIF89a')): return '.gif'
+    if data.startswith(b'ID3') or data.startswith((b'\xff\xfb', b'\xff\xf3', b'\xff\xf2')): return '.mp3'
+    if data[4:8] == b'ftyp': return '.m4a'
+    return ''
+
+
+def download(api, folder, row, file_id, size):
+    if size > LIMIT:
+        return 'too_large'
+    try:
+        data = api.download(file_id, LIMIT)
+        if row['kind'] == 'document':
+            suffix = doc_extension(data, row.get('file_name', ''))
+            if not suffix or suffix not in DOC_EXTS | {'.jpg', '.png', '.webp', '.ogg', '.mp3', '.m4a'}:
+                return 'unsupported'
+        elif row['kind'] == 'video':
+            if data[4:8] == b'ftyp':
+                suffix = '.mp4'
+            else:
+                suffix = extension(data)
+            if suffix not in ('.mp4', '.webm', '.gif'):
+                return 'unsupported'
+        else:
+            suffix = extension(data)
+            if not suffix or (suffix in ('.png', '.jpg', '.webp')) != (row['kind'] == 'photo'):
+                return 'unsupported'
+            if row['kind'] in ('voice', 'audio') and suffix not in ('.ogg', '.mp3', '.m4a', '.wav', '.flac'):
+                return 'unsupported'
+        path = folder / ('in-' + str(int(row['id'])) + suffix)
+        tmp = path.with_suffix('.part')
+        tmp.write_bytes(data)
+        tmp.replace(path)
+        return str(path)
+    except Exception:
+        return 'unavailable'
+
+
+def prune(folder):
+    files = sorted((f for f in folder.glob('in-*') if f.is_file()),
+                   key=lambda f: f.stat().st_mtime, reverse=True)
+    for i, f in enumerate(files):
+        if i >= 32 or f.stat().st_mtime < time.time() - 1800:
+            f.unlink(missing_ok=True)
+
+
+def enrich(api, folder, rows, previews, root=None):
+    prune(folder)
+    jobs = []
+    stt_ready = bool(root and (root / 'stt.json').is_file())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        count, links = 0, 0
+        for row in reversed(rows):
+            if '_file' in row:
+                fid, size = row.pop('_file')
+                count += 1
+                if count <= 6:
+                    jobs.append((row, 'local', pool.submit(download, api, folder, row, fid, size)))
+                else:
+                    row['local'] = 'batch_limit'
+            if previews and not row['bot'] and links < 2:
+                url = next((u for u in row.get('links', []) if safe_url(u)), None)
+                if url:
+                    links += 1
+                    jobs.append((row, 'preview', pool.submit(preview, url, folder, row['id'])))
+        for row, key, future in jobs:
+            try:
+                row[key] = future.result()
+            except Exception:
+                row[key] = 'unavailable'
+        if stt_ready:
+            from speech import transcribe
+            stt_jobs = []
+            for row in rows:
+                local = row.get('local', '')
+                if row.get('kind') in ('voice', 'audio') and local and Path(local).is_file():
+                    stt_jobs.append((row, pool.submit(transcribe, root, Path(local))))
+            for row, future in stt_jobs:
+                try:
+                    text = future.result()
+                    if text:
+                        row['transcript'] = text
+                except Failure as ex:
+                    row['transcript_status'] = str(ex.code)
+                except Exception:
+                    row['transcript_status'] = 'stt_unavailable'
+    prune(folder)
