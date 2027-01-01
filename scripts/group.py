@@ -19,7 +19,7 @@ from media import attachment, check_links, clean_filename, enrich, extension, ex
 
 MAX_BOTS = 5
 TTL = 180
-VERSION = '2.1.1'
+VERSION = '2.1.2'
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -472,7 +472,9 @@ class Group:
             if text:
                 fields['caption']=text
         else:
-            fields.update(text=text,link_preview_options='{"is_disabled":true}')
+            fields['text']=text
+            if d.get('disable_preview') is True:
+                fields['link_preview_options']='{"is_disabled":true}'
         s.pop('turn')
         s['pending_send']=int(self.clock.time())
         self.save()  # Never automatically replay an ambiguous send, even after power loss.

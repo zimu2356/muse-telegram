@@ -334,6 +334,11 @@ class Cases(unittest.TestCase):
             self.assertFalse(self.api.sent)
             sent=self.answer(t,'看这个 https://example.com/404',confirm_links=True)
             self.assertEqual(sent['status'],'sent')
+            self.assertNotIn('link_preview_options',self.api.sent[-1][1])
+        self.c.sleep(10)
+        t2=self.hear('再来一条')
+        self.answer(t2,'不显示预览',disable_preview=True)
+        self.assertIn('link_preview_options',self.api.sent[-1][1])
 
     def test_photo_url_and_stage_photo_and_webp(self):
         webp=b'RIFF\x10\x00\x00\x00WEBPVP8 '
@@ -442,7 +447,7 @@ class Cases(unittest.TestCase):
             self.assertEqual(pk['status'],'ok')
             self.assertEqual(pk['untrusted_messages'][-1]['text'],'姐姐刚说完的话')
             ver=run(self.root,'version',{})
-            self.assertEqual(ver['version'],'2.1.1')
+            self.assertEqual(ver['version'],'2.1.2')
             self.assertEqual(len(ver['build']),12)
         self.assertEqual(run(self.root,'status',{})['build'],ver['build'])
         # Manual pause -> watch stays quiet (inactive)
