@@ -104,6 +104,18 @@ def render(data, old, new):
     return (text + block(new, nl)).encode()
 
 
+def memory_tidy_sunday(base, now):
+    if dt.datetime.fromtimestamp(now, dt.timezone(dt.timedelta(hours=8))).weekday() != 6:
+        return False
+    mfile = base / 'memory-tidy' / 'state.json'
+    if not mfile.is_file() or mfile.is_symlink():
+        return False
+    try:
+        return read_json(mfile).get('enabled') is True
+    except Exception:
+        return False
+
+
 def idle(base, bot, now):
     state = read_json(base / 'state.json')
     require(state.get('bot') == bot, 'wrong_account')
@@ -341,6 +353,8 @@ class Review:
             return dict(status='rejected', key=key, dismissed=bool(d.get('dismiss') is True))
         require(s['enabled'], 'paused')
         idle(self.base, self.bot, self.now)
+        if cmd == 'begin' and memory_tidy_sunday(self.base, self.now):
+            return dict(status='defer_memory_day')
         if cmd == 'begin' and s.get('proposal'):
             return dict(status='proposal_pending', proposal=s['proposal'])
         require(s.get('last_review', -1) < self.day, 'already_reviewed')

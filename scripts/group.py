@@ -19,7 +19,7 @@ from media import attachment, check_links, clean_filename, enrich, extension, ex
 
 MAX_BOTS = 5
 TTL = 180
-VERSION = '2.1.3'
+VERSION = '2.2.0'
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -55,6 +55,32 @@ def growth_proposal_info(root, mark_daytime=False, now=None):
         if not (9 <= hour < 22):
             return None
         stamp = root / 'growth' / '.reminded'
+        if stamp.is_file() and stamp.read_text('utf8').strip() == prop['id']:
+            return None
+        stamp.write_text(prop['id'], 'utf8')
+        return summary
+    except Exception:
+        return None
+
+
+def memory_proposal_info(root, mark_daytime=False, now=None):
+    """Read-only peek at memory-tidy/state.json for pending proposal reminder (no memory import)."""
+    try:
+        mfile = root / 'memory-tidy' / 'state.json'
+        if not mfile.is_file() or mfile.is_symlink():
+            return None
+        prop = json.loads(mfile.read_text('utf8')).get('proposal')
+        t = time.time() if now is None else now
+        if not isinstance(prop, dict) or not prop.get('id') or t > prop.get('expires_at', 0):
+            return None
+        summary = dict(id=prop['id'], summary=prop.get('summary', ''), shrink_pct=prop.get('shrink_pct', 0),
+                       archived_count=prop.get('archived_count', 0), expires_at=prop.get('expires_at'))
+        if not mark_daytime:
+            return summary
+        hour = dt.datetime.fromtimestamp(t, dt.timezone(dt.timedelta(hours=8))).hour
+        if not (9 <= hour < 22):
+            return None
+        stamp = root / 'memory-tidy' / '.reminded'
         if stamp.is_file() and stamp.read_text('utf8').strip() == prop['id']:
             return None
         stamp.write_text(prop['id'], 'utf8')
@@ -366,10 +392,14 @@ class Group:
                     return self.view('invited')
             if was_pair and self.s.get('chat'):
                 return dict(status='bound',chat_id=self.s['chat'])
+        out_idle=dict(status='idle')
         reminder=growth_proposal_info(self.root,mark_daytime=True,now=self.clock.time())
         if reminder:
-            return dict(status='idle',growth_proposal_reminder=reminder)
-        return dict(status='idle')
+            out_idle['growth_proposal_reminder']=reminder
+        mem_rem=memory_proposal_info(self.root,mark_daytime=True,now=self.clock.time())
+        if mem_rem:
+            out_idle['memory_proposal_reminder']=mem_rem
+        return out_idle
 
     def upload(self,name,photo=False):
         if not name:
@@ -648,7 +678,8 @@ def run(root,cmd,cfg):
                     previews=s.get('previews',False),verify_links=s.get('verify_links',True),
                     owner_id=s.get('owner_id'),owner_only=s.get('owner_only',False),
                     voice_ready=(root/'voice.json').is_file(),stt_ready=(root/'stt.json').is_file(),
-                    growth_proposal=growth_proposal_info(root))
+                    growth_proposal=growth_proposal_info(root),
+                    memory_proposal=memory_proposal_info(root))
     with exclusive(root):
         s=read(root)
         now=time.time()

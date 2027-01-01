@@ -447,7 +447,7 @@ class Cases(unittest.TestCase):
             self.assertEqual(pk['status'],'ok')
             self.assertEqual(pk['untrusted_messages'][-1]['text'],'姐姐刚说完的话')
             ver=run(self.root,'version',{})
-            self.assertEqual(ver['version'],'2.1.3')
+            self.assertEqual(ver['version'],'2.2.0')
             self.assertEqual(len(ver['build']),12)
         self.assertEqual(run(self.root,'status',{})['build'],ver['build'])
         # Manual pause -> watch stays quiet (inactive)
@@ -507,6 +507,16 @@ class Cases(unittest.TestCase):
         self.assertEqual(idle1['growth_proposal_reminder']['id'],'p123')
         self.assertNotIn('growth_proposal_reminder',self.g.wait(5))
         self.assertEqual(run(self.root,'status',{})['growth_proposal']['id'],'p123')
+        # 3b. Daytime memory-tidy proposal reminder also fires once and respects expiry
+        mdir=self.root/'memory-tidy'
+        mdir.mkdir(exist_ok=True)
+        (mdir/'state.json').write_text(json.dumps(dict(proposal=dict(
+            id='m456',summary='归档测试',shrink_pct=12.5,archived_count=3,
+            expires_at=int(self.c.t)+3600))),'utf8')
+        idle2=self.g.wait(5)
+        self.assertEqual(idle2['memory_proposal_reminder']['id'],'m456')
+        self.assertNotIn('memory_proposal_reminder',self.g.wait(5))
+        self.assertEqual(run(self.root,'status',{})['memory_proposal']['id'],'m456')
         # 4. Rollback backup + restore swaps skill dir cleanly without touching data
         from rollback import snapshot, restore
         with tempfile.TemporaryDirectory() as td:
