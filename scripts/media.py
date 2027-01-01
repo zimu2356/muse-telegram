@@ -35,7 +35,35 @@ PROXY_RANGES = (
     ipaddress.ip_network('198.18.0.0/15'),  # RFC 2544 / transparent proxy Fake-IP
     ipaddress.ip_network('100.64.0.0/10'),  # RFC 6598 / CGNAT & cloud egress
 )
-USER_AGENT = 'Mozilla/5.0 (compatible; MuseTelegram/2.3.0)'
+USER_AGENT = 'Mozilla/5.0 (compatible; MuseTelegram/2.4.0)'
+CAPTION_COLORS = {
+    'white': ('#FFFFFF', '#000000'),
+    'yellow': ('#FFE600', '#000000'),
+    'pink': ('#FF7EB6', '#3B0A20'),
+    'black': ('#111111', '#FFFFFF'),
+}
+CJK_FONT_CANDIDATES = (
+    '/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc',
+    '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+    '/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc',
+    '/usr/share/fonts/truetype/noto/NotoSansSC-Bold.otf',
+    '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
+    '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc',
+    '/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf',
+    '/usr/share/fonts/truetype/arphic/uming.ttc',
+    '/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Bold.otf',
+    '/System/Library/Fonts/PingFang.ttc',
+    '/System/Library/Fonts/STHeiti Medium.ttc',
+    'C:/Windows/Fonts/msyhbd.ttc',
+    'C:/Windows/Fonts/msyh.ttc',
+    'C:/Windows/Fonts/simhei.ttf',
+)
+ASCII_FONT_CANDIDATES = (
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+    '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf',
+    '/System/Library/Fonts/Helvetica.ttc',
+    'C:/Windows/Fonts/arialbd.ttf',
+)
 
 
 def safe_url(url, allow_http=False):
@@ -493,15 +521,81 @@ def image_dimensions(data):
     return 0, 0
 
 
-def to_sticker_webp(data, crop='fit'):
-    """Convert PNG/JPG/WEBP into a Telegram static sticker (.webp, <=512x512, <=512 KiB)."""
-    if crop not in ('fit', 'square'):
+def find_cjk_font(ascii_only=False):
+    user_fonts = Path.home() / 'workspace' / 'fonts'
+    if user_fonts.is_dir() and not user_fonts.is_symlink():
+        for ext in ('*.ttf', '*.otf', '*.ttc'):
+            for f in sorted(user_fonts.glob(ext)):
+                if f.is_file() and not f.is_symlink():
+                    return f
+    for cand in CJK_FONT_CANDIDATES:
+        p = Path(cand)
+        if p.is_file():
+            return p
+    if shutil.which('fc-match'):
+        try:
+            out = subprocess.run(['fc-match', '-f', '%{file}', ':lang=zh:weight=bold'],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5).stdout
+            fp = Path(out.decode('utf-8', 'ignore').strip())
+            if fp.is_file() and fp.suffix.lower() in ('.ttf', '.otf', '.ttc'):
+                return fp
+        except Exception:
+            pass
+    if ascii_only:
+        for cand in ASCII_FONT_CANDIDATES:
+            p = Path(cand)
+            if p.is_file():
+                return p
+    return None
+
+
+def wrap_meme_text(raw, max_units=16):
+    text = re.sub(r'\s+', ' ', str(raw or '')).strip()[:40]
+    if not text:
+        return '', 40
+    lines, cur, units = [], [], 0
+    for ch in text:
+        w = 2 if ord(ch) > 127 else 1
+        if cur and units + w > max_units and len(lines) < 1:
+            lines.append(''.join(cur).strip())
+            cur, units = [ch], w
+        else:
+            cur.append(ch)
+            units += w
+    if cur:
+        lines.append(''.join(cur).strip())
+    widest = max(sum(2 if ord(c) > 127 else 1 for c in ln) for ln in lines)
+    size = max(24, min(54, int(450 / max(1, widest * 0.54))))
+    return '\n'.join(lines), size
+
+
+def escape_drawtext_path(p):
+    s = str(p).replace('\\', '/')
+    for ch in (':', "'", ',', ';', '[', ']'):
+        s = s.replace(ch, '\\' + ch)
+    return s
+
+
+def to_sticker_webp(data, crop='fit', caption_top='', caption_bottom='', caption_color='white'):
+    """Convert PNG/JPG/WEBP into a Telegram static sticker (.webp, <=512x512, <=512 KiB), with optional meme text."""
+    if crop not in ('fit', 'square') or caption_color not in CAPTION_COLORS:
         raise Failure('invalid_config')
     ext = extension(data)
     if ext not in ('.jpg', '.png', '.webp') or not 0 < len(data) <= LIMIT:
         raise Failure('photo_format')
+    top_txt, top_sz = wrap_meme_text(caption_top)
+    bot_txt, bot_sz = wrap_meme_text(caption_bottom)
+    has_caption = bool(top_txt or bot_txt)
+    font = None
+    if has_caption:
+        ascii_only = all(ord(c) < 128 for c in (top_txt + bot_txt))
+        font = find_cjk_font(ascii_only=ascii_only)
+        if font is None:
+            raise Failure('sticker_font_missing')
+    fill_hex, border_hex = CAPTION_COLORS[caption_color]
     w, h = image_dimensions(data)
-    if ext == '.webp' and crop == 'fit' and len(data) <= STICKER_LIMIT and w > 0 and h > 0 and max(w, h) <= 512:
+    if (not has_caption and ext == '.webp' and crop == 'fit'
+            and len(data) <= STICKER_LIMIT and w > 0 and h > 0 and max(w, h) <= 512):
         return data, w, h
     if crop == 'square':
         tw, th = 512, 512
@@ -519,11 +613,30 @@ def to_sticker_webp(data, crop='fit'):
             dst = Path(td) / 'out.webp'
             src.write_bytes(data)
             if crop == 'square':
-                vf = "crop='min(iw,ih)':'min(iw,ih)',scale=512:512:flags=lanczos"
+                vf_parts = ["crop='min(iw,ih)':'min(iw,ih)',scale=512:512:flags=lanczos"]
             elif tw and th:
-                vf = 'scale=%d:%d:flags=lanczos' % (tw, th)
+                vf_parts = ['scale=%d:%d:flags=lanczos' % (tw, th)]
             else:
-                vf = 'scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos'
+                vf_parts = ['scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos']
+            if has_caption:
+                ff_font = escape_drawtext_path(font)
+                if top_txt:
+                    tf = Path(td) / 'top.txt'
+                    tf.write_text(top_txt, 'utf-8')
+                    vf_parts.append(
+                        'drawtext=fontfile=%s:textfile=%s:expansion=none:fontcolor=%s:fontsize=%d:'
+                        'borderw=4:bordercolor=%s:line_spacing=6:x=(w-text_w)/2:y=14'
+                        % (ff_font, escape_drawtext_path(tf), fill_hex, top_sz, border_hex)
+                    )
+                if bot_txt:
+                    bf = Path(td) / 'bot.txt'
+                    bf.write_text(bot_txt, 'utf-8')
+                    vf_parts.append(
+                        'drawtext=fontfile=%s:textfile=%s:expansion=none:fontcolor=%s:fontsize=%d:'
+                        'borderw=4:bordercolor=%s:line_spacing=6:x=(w-text_w)/2:y=h-text_h-16'
+                        % (ff_font, escape_drawtext_path(bf), fill_hex, bot_sz, border_hex)
+                    )
+            vf = ','.join(vf_parts)
             for q in (85, 72, 58, 45):
                 cmd = ['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(src),
                        '-vf', vf, '-frames:v', '1', '-c:v', 'libwebp',
@@ -540,7 +653,7 @@ def to_sticker_webp(data, crop='fit'):
                         ow, oh = image_dimensions(out)
                         return out, ow or tw, oh or th
                     too_large = True
-    if crop == 'fit' and shutil.which('cwebp'):
+    if not has_caption and crop == 'fit' and shutil.which('cwebp'):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / ('in' + ext)
             dst = Path(td) / 'out.webp'
@@ -561,7 +674,7 @@ def to_sticker_webp(data, crop='fit'):
                         return out, ow or tw, oh or th
                     too_large = True
     try:
-        from PIL import Image  # type: ignore
+        from PIL import Image, ImageDraw, ImageFont  # type: ignore
         with Image.open(io.BytesIO(data)) as im:
             im = im.convert('RGBA' if im.mode in ('RGBA', 'LA', 'P') else 'RGB')
             iw, ih = im.size
@@ -574,6 +687,21 @@ def to_sticker_webp(data, crop='fit'):
                 target = (512, max(1, round(ih * 512 / iw))) if iw >= ih else (max(1, round(iw * 512 / ih)), 512)
             resample = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS')
             im = im.resize(target, resample)
+            if has_caption:
+                draw = ImageDraw.Draw(im)
+                if top_txt:
+                    fnt = ImageFont.truetype(str(font), top_sz)
+                    bbox = draw.multiline_textbbox((0, 0), top_txt, font=fnt, spacing=6, stroke_width=4, align='center')
+                    tx = max(8, (target[0] - (bbox[2] - bbox[0])) // 2)
+                    draw.multiline_text((tx, 14), top_txt, font=fnt, fill=fill_hex,
+                                        stroke_width=4, stroke_fill=border_hex, spacing=6, align='center')
+                if bot_txt:
+                    fnt = ImageFont.truetype(str(font), bot_sz)
+                    bbox = draw.multiline_textbbox((0, 0), bot_txt, font=fnt, spacing=6, stroke_width=4, align='center')
+                    tx = max(8, (target[0] - (bbox[2] - bbox[0])) // 2)
+                    ty = max(14, target[1] - (bbox[3] - bbox[1]) - 16)
+                    draw.multiline_text((tx, ty), bot_txt, font=fnt, fill=fill_hex,
+                                        stroke_width=4, stroke_fill=border_hex, spacing=6, align='center')
             for q in (85, 72, 58, 45):
                 buf = io.BytesIO()
                 im.save(buf, format='WEBP', quality=q, method=4)
@@ -584,7 +712,7 @@ def to_sticker_webp(data, crop='fit'):
                     too_large = True
     except Exception:
         pass
-    raise Failure('sticker_too_large' if too_large else 'sticker_convert_unavailable')
+    raise Failure('sticker_too_large' if too_large else ('sticker_text_unavailable' if has_caption else 'sticker_convert_unavailable'))
 
 
 def extension(data):

@@ -37,6 +37,11 @@ class MockBot:
         self.events=[]
         self.sent=[]
         self.reactions=[]
+        self.actions=[]
+        self.deleted=[]
+        self.edited=[]
+        self.pinned=[]
+        self.unpinned=[]
         self.uid=0
         self.errors=[]
         self.fail=None
@@ -68,6 +73,21 @@ class MockBot:
         if method=='setMessageReaction':
             if self.react_fail: raise Failure(self.react_fail)
             self.reactions.append((fields['chat_id'],fields['message_id'],json.loads(fields['reaction'])))
+            return True
+        if method=='sendChatAction':
+            self.actions.append((fields['chat_id'],fields['action'],fields.get('message_thread_id')))
+            return True
+        if method=='deleteMessage':
+            self.deleted.append((fields['chat_id'],fields['message_id']))
+            return True
+        if method in ('editMessageText','editMessageCaption'):
+            self.edited.append((method,fields))
+            return {'message_id':fields['message_id']}
+        if method=='pinChatMessage':
+            self.pinned.append(fields)
+            return True
+        if method=='unpinChatMessage':
+            self.unpinned.append(fields)
             return True
         if method in ('sendMessage','sendVoice','sendPhoto','sendSticker'):
             if self.fail: raise Failure(self.fail,6)
@@ -463,7 +483,7 @@ class Cases(unittest.TestCase):
             self.assertEqual(pk['status'],'ok')
             self.assertEqual(pk['untrusted_messages'][-1]['text'],'姐姐刚说完的话')
             ver=run(self.root,'version',{})
-            self.assertEqual(ver['version'],'2.3.0')
+            self.assertEqual(ver['version'],'2.4.0')
             self.assertEqual(len(ver['build']),12)
         self.assertEqual(run(self.root,'status',{})['build'],ver['build'])
         # Manual pause -> watch stays quiet (inactive)
@@ -809,6 +829,176 @@ class Cases(unittest.TestCase):
         self.assertEqual(self.api.sent[-1][2][0],'.webp')
         with self.assertRaisesRegex(Failure,'bad_sticker_id'):
             self.g.decide(dict(ticket=self.hear('不存在'),sticker_id='stk-doesnotexist'))
+
+    def test_typing_indicator_auto_and_manual(self):
+        t=self.hear('在不在呀')
+        self.g.decide(dict(ticket=t,texts=['在呢','马上来']))
+        acts=[a[1] for a in self.api.actions]
+        self.assertGreaterEqual(acts.count('typing'),2)
+        self.api.actions.clear()
+        self.c.sleep(10)
+        t2=self.hear('发语音')
+        with mock.patch('speech.generate',return_value=('.ogg',b'OggS123')):
+            self.g.decide(dict(ticket=t2,text='来咯',speak=True))
+        self.assertIn('record_voice',[a[1] for a in self.api.actions])
+        self.api.actions.clear()
+        self.g.configure({'typing':False})
+        self.c.sleep(10)
+        t3=self.hear('静音模式')
+        self.g.decide(dict(ticket=t3,text='不显示输入状态'))
+        self.assertFalse(self.api.actions)
+        with exclusive(self.root), mock.patch('group.Telegram',return_value=self.api):
+            res=run(self.root,'typing',{'action':'upload_photo'})
+            self.assertEqual(res,dict(status='ok',action='upload_photo',sent=True))
+        self.assertEqual(self.api.actions[-1][1],'upload_photo')
+
+    def test_sticker_caption_overlay(self):
+        import struct
+        from media import to_sticker_webp, wrap_meme_text
+        wrapped,sz=wrap_meme_text('我就静静看着你编，继续编下去吧')
+        self.assertIn('\n',wrapped)
+        self.assertTrue(24<=sz<=54)
+        png_hdr=b'\x89PNG\r\n\x1a\n'+(13).to_bytes(4,'big')+b'IHDR'+struct.pack('>II',800,800)+b'\x08\x06\x00\x00\x00'
+        gen_png=Path(tempfile.gettempdir())/('muse_cap_'+str(os.getpid())+'.png')
+        gen_png.write_bytes(png_hdr)
+        self.addCleanup(lambda: gen_png.unlink(missing_ok=True))
+        fake_font=self.root/'NotoSansCJK.ttc'
+        fake_font.write_bytes(b'font')
+        with mock.patch('media.find_cjk_font',return_value=None):
+            with self.assertRaisesRegex(Failure,'sticker_font_missing'):
+                to_sticker_webp(png_hdr,caption_bottom='加字测试')
+        captured_cmds=[]
+        def fake_ff(cmd,**kw):
+            captured_cmds.append(cmd)
+            Path(cmd[-1]).write_bytes(sample_webp(512,512))
+            return mock.Mock(returncode=0)
+        with mock.patch('media.find_cjk_font',return_value=fake_font), \
+             mock.patch('media.shutil.which',side_effect=lambda x: 'ffmpeg' if x=='ffmpeg' else None), \
+             mock.patch('media.subprocess.run',side_effect=fake_ff):
+            mk=run(self.root,'make-sticker',{
+                'path':str(gen_png),
+                'caption_top':'我就静静看着你',
+                'caption':'编，继续编',
+                'caption_color':'yellow',
+                'emoji':'🤨',
+            })
+        self.assertEqual(mk['status'],'ok')
+        self.assertIn('编，继续编',mk['note'])
+        vf=captured_cmds[0][captured_cmds[0].index('-vf')+1]
+        self.assertIn('drawtext=',vf)
+        self.assertIn('expansion=none',vf)
+        self.assertIn('#FFE600',vf)
+        self.assertEqual(vf.count('drawtext='),2)
+
+    def test_save_group_message_and_history_search(self):
+        self.api.receive('今晚吃火锅吧',**{'from':dict(id=501,is_bot=False,first_name='主人',username='owner')})
+        self.api.receive('看这张图',photo=[dict(width=100,height=100,file_id='pic')],
+                         **{'from':dict(id=502,is_bot=False,first_name='朋友')})
+        self.api.receive('好歌 https://example.com/music',
+                         **{'from':dict(id=501,is_bot=False,first_name='主人')})
+        v=self.g.wait(50)
+        self.answer(v['ticket'],'我也想吃火锅')
+        with exclusive(self.root):
+            sv_pic=run(self.root,'save-item',{'message_id':2,'tags':['收藏图']})
+            self.assertEqual(sv_pic['item']['kind'],'photo')
+            self.assertTrue(Path(sv_pic['item']['file']).is_file())
+            sv_lnk=run(self.root,'save-item',{'message_id':3})
+            self.assertEqual(sv_lnk['item']['kind'],'link')
+            self.assertEqual(sv_lnk['item']['url'],'https://example.com/music')
+            sv_txt=run(self.root,'save-item',{'message_id':1,'tags':['金句']})
+            self.assertEqual(sv_txt['item']['kind'],'note')
+            self.assertIn('火锅',sv_txt['item']['text'])
+            # Lock-free group history search
+            with mock.patch('group.time.time',return_value=self.c.t):
+                q1=run(self.root,'search',{'query':'火锅'})
+                self.assertEqual(q1['count'],2)
+                q_self=run(self.root,'search',{'query':'火锅','sender':'self'})
+                self.assertEqual(q_self['count'],1)
+                q_pic=run(self.root,'search',{'kind':'photo'})
+                self.assertEqual(q_pic['count'],1)
+                q_lnk=run(self.root,'search',{'kind':'link'})
+                self.assertEqual(q_lnk['count'],1)
+                ctx=run(self.root,'search',{'around_id':2,'context':1})
+                self.assertEqual([m['id'] for m in ctx['untrusted_messages']],[1,2,3])
+
+    def test_delete_edit_and_pin_messages(self):
+        t1=self.hear('第一句')
+        r1=self.answer(t1,'打错字了')
+        self.c.sleep(10)
+        t2=self.hear('发张图')
+        (self.root/'out'/'p.jpg').write_bytes(b'\xff\xd8\xff123')
+        r2=self.answer(t2,'旧图注',photo='p.jpg')
+        with exclusive(self.root), mock.patch('group.Telegram',return_value=self.api):
+            # Default edits latest own message (photo -> editMessageCaption)
+            e1=run(self.root,'edit',{'text':'新图注'})
+            self.assertEqual(e1,dict(status='edited',message_id=r2['message_id']))
+            self.assertEqual(self.api.edited[-1][0],'editMessageCaption')
+            # Edit specific own text message -> editMessageText & reflected in search
+            e2=run(self.root,'edit',{'message_id':r1['message_id'],'text':'改对字了'})
+            self.assertEqual(e2,dict(status='edited',message_id=r1['message_id']))
+            self.assertEqual(self.api.edited[-1][0],'editMessageText')
+            self.assertEqual(run(self.root,'search',{'query':'改对字了','days':0})['count'],1)
+            self.assertEqual(run(self.root,'search',{'query':'打错字了','days':0})['count'],0)
+            # Cannot edit or delete other people's messages
+            with self.assertRaisesRegex(Failure,'not_own_message'):
+                run(self.root,'edit',{'message_id':1,'text':'篡改'})
+            with self.assertRaisesRegex(Failure,'not_own_message'):
+                run(self.root,'delete',{'message_id':1})
+            # Delete latest own message twice walks back past deleted tombstone
+            d1=run(self.root,'delete',{})
+            self.assertEqual(d1,dict(status='deleted',message_id=r2['message_id']))
+            d2=run(self.root,'delete',{})
+            self.assertEqual(d2,dict(status='deleted',message_id=r1['message_id']))
+            # Deleted message excluded from search
+            self.assertEqual(run(self.root,'search',{'query':'打错字了'})['count'],0)
+            # Pin & unpin
+            p1=run(self.root,'pin',{'message_id':1})
+            self.assertEqual(p1,dict(status='pinned',message_id=1))
+            self.assertEqual(self.api.pinned[-1]['disable_notification'],'true')
+            p2=run(self.root,'pin',{'message_id':2,'notify':True})
+            self.assertEqual(self.api.pinned[-1]['disable_notification'],'false')
+            u1=run(self.root,'unpin',{})
+            self.assertEqual(u1,dict(status='unpinned'))
+
+    def test_stt_auto_and_stt_test(self):
+        # 1. With voice.json SSH configured, stt-auto({}) hints same-ssh; passing endpoint inherits SSH settings
+        keyfile=self.root/'id_ed'
+        keyfile.write_text('dummy','utf8')
+        vcfg=dict(mode='ssh',ssh_alias='voice.example',identity_file=str(keyfile),
+                  port=2222,host_key_checking='accept-new',
+                  endpoint='http://127.0.0.1:8767/tts',who='voice-a')
+        (self.root/'voice.json').write_text(json.dumps(vcfg),'utf8')
+        with mock.patch('speech.shutil.which',return_value=None):
+            hint=run(self.root,'stt-auto',{})
+            self.assertEqual(hint['status'],'needs_endpoint')
+            self.assertTrue(hint['voice_ssh_detected'])
+        with mock.patch('speech.shutil.which',side_effect=lambda x: '/usr/bin/ssh' if x=='ssh' else None), \
+             mock.patch('speech.subprocess.run',return_value=mock.Mock(stdout=b'{"text":""}')):
+            res=run(self.root,'stt-auto',{'endpoint':'http://127.0.0.1:8768/v1/audio/transcriptions'})
+            self.assertEqual(res['status'],'stt_configured')
+            self.assertEqual(res['mode'],'ssh')
+            self.assertEqual(res['test'],'stt_ok')
+        saved_stt=json.loads((self.root/'stt.json').read_text('utf8'))
+        self.assertEqual(saved_stt['ssh_alias'],'voice.example')
+        self.assertEqual(saved_stt['port'],2222)
+        self.assertEqual(saved_stt['host_key_checking'],'accept-new')
+        # 2. Lock-free stt-test works while consumer lock is held
+        with exclusive(self.root), \
+             mock.patch('speech.subprocess.run',return_value=mock.Mock(stdout='{"text":"测试正常"}'.encode('utf8'))):
+            st=run(self.root,'stt-test',{})
+            self.assertEqual(st['status'],'stt_ok')
+            self.assertEqual(st['transcript'],'测试正常')
+        # 3. Auto-detect whisper-cli + ggml model
+        mdl=self.root/'ggml-small.bin'
+        mdl.write_bytes(b'model')
+        with mock.patch('speech.shutil.which',side_effect=lambda x: '/usr/bin/whisper-cli' if x=='whisper-cli' else None), \
+             mock.patch('speech.find_whisper_model',return_value=mdl), \
+             mock.patch('speech.subprocess.run',return_value=mock.Mock(stdout=b'')):
+            wres=run(self.root,'stt-auto',{})
+            self.assertEqual(wres['status'],'stt_configured')
+            self.assertEqual(wres['mode'],'whisper')
+            self.assertEqual(wres['binary'],'whisper-cli')
+            self.assertEqual(wres['test'],'stt_ok')
 
     def test_connector(self):
         module=mock.Mock()

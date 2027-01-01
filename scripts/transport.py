@@ -98,7 +98,10 @@ class Telegram:
     def __call__(self, method, fields=None, voice=None):
         fields = fields or {}
         if method not in {'getMe','getWebhookInfo','getUpdates','getChat','getChatMember','getFile',
-                          'sendMessage','sendVoice','sendPhoto','sendSticker','setMySettings','setMessageReaction'}:
+                          'sendMessage','sendVoice','sendPhoto','sendSticker','sendChatAction',
+                          'deleteMessage','editMessageText','editMessageCaption',
+                          'pinChatMessage','unpinChatMessage',
+                          'setMySettings','setMessageReaction'}:
             raise Failure('unsupported_method')
         try:
             body, ct = encode(fields, voice, 'sticker' if method == 'sendSticker' else None)

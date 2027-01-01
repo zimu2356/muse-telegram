@@ -6,18 +6,23 @@
 
 ---
 
-## 核心特性（v2.3.0）
+## 核心特性（v2.4.0）
 
 - **单实例守群与断线自报**：文件锁防重复启动；配合低频 `watch` 自动重挂，异常暂停或长时间掉线自愈后主动私聊报告。
-- **多号防撞话与自然群聊节奏**：支持按账号错峰随机延迟（精度 0.1 秒），`@` 点名 / 回复 / 提及称呼 / 语音 0 延迟；发前二次拉取防插话（`changed`），相似内容仅软提醒一次（`similar`），随时可无锁 `peek` 查看近况；支持 **Telegram 原生表情回应（`react`）**（可只点表情不刷屏，也可边点边回）和**短句两连发（`texts`）**（中间自动隔 3.1 秒并检测插话）。
-- **表情包模式（生图做贴纸 + 顺群表情包 + 个人表情包库）**：
-  - 自动接收并看懂群里发来的 Telegram 表情包（静态 `.webp` / 动图缩略图 / 视频贴纸 + 对应 emoji）；
-  - `group make-sticker` 将生图产出或公开图一键缩放转换为 Telegram 标准静态贴纸（`≤512×512` 保留透明底、`.webp ≤512 KiB`）并永久编目入库；
-  - `group save-sticker` 顺手收藏群里别人发来的表情包；`group stickers` 随时按标签/关键词挑选；`reply` 传 `sticker_id` 原生 `sendSticker` 发出大表情包气泡（支持单发或先说一句短话再丢表情包）。
-- **图文、视频、文件、链接、语音与收藏夹全链路**：
-  - 自动下载群图片（相册 0.8s 聚合）、群视频、群语音（可选 `stt-config` 自动转文字）与常见群文件（PDF/TXT/MD/JSON/Office/ZIP 等）；
-  - 兼容代理环境的公开链接简介与 X / Twitter 官方嵌入预览（标题、正文、封面图 `local_cover`），发前自动链接核验（只提醒不硬拦），发出的链接保留 Telegram 卡片预览；
-  - `photo_url` / `stage-photo` 一键存图发群，与 `save-item` / `saved` 统一写入独立收藏夹索引（`saved/index.jsonl`，支持 `note` 与 `tags` 检索和 `saved_id` 复发，不占 `MEMORY.md` 常驻上下文）；`speak: true` 或 `stage-voice` 自动转 Opus 语音气泡。
+- **多号防撞话与真人感群聊交互**：
+  - 按账号错峰随机延迟（精度 0.1 秒），`@` 点名 / 回复 / 提及称呼 / 语音 0 延迟；发前二次拉取防插话（`changed`），相似内容仅软提醒一次（`similar`），随时无锁 `peek` 偷瞄近况；
+  - **正在输入状态（`sendChatAction`）**：合成语音（`record_voice`）、拉图（`upload_photo`）、等待和两连发间隙自动在群顶部显示“正在输入/录语音...”，亦支持无锁 `group typing` 主动触发；
+  - **原生表情回应（`react`）与短句两连发（`texts`）**：可只点表情不刷屏（不计连发），也可边点边回；两连发中间隔 3.1 秒自动检测插话；
+  - **引用 / 撤回 / 编辑 / 置顶**：支持 `reply_to` 引用、无锁 `group delete` 撤回自己刚发错的消息、无锁 `group edit` 修改刚发的错别字、无锁 `group pin` / `unpin` 置顶或取消置顶（删改严格限定本账号自有消息）。
+- **表情包模式（生图 + 加字做贴纸 + 顺群表情包 + 个人表情包库）**：
+  - 自动接收并看懂群内 Telegram 贴纸（静态 `.webp` / 动图缩略图 / 视频贴纸 + emoji）；
+  - `group make-sticker` 支持给生图结果、公开图或收藏图一键加字（`caption` / `caption_top` / `caption_bottom`，自动探测中文字体、经典白字/黄字/粉字/黑字描边、自动换行）并缩放为 Telegram 标准静态贴纸（`≤512×512`、`.webp ≤512 KiB`）编目入库；
+  - `group save-sticker` 顺手收藏群贴纸；`group stickers` 随时按关键词挑选；`reply` 传 `sticker_id` 原生 `sendSticker` 发出大贴纸（单发或先说一句再丢贴纸）。
+- **图文、视频、文件、链接、语音、一键 STT、收藏夹与群历史搜索**：
+  - 自动下载群图（相册 0.8s 聚合）、群视频、群语音与常见群文件；新增 **`group stt-auto` 一键配置语音转文字**（自动探测本机 Whisper 或直接复用 `voice.json` SSH 主机/私钥）与无锁 **`group stt-test`**；
+  - 兼容代理环境的公开链接简介与 X / Twitter 官方嵌入预览，发前自动链接核验，发出保留 Telegram 卡片预览；
+  - **群历史按月留档与无锁检索（`group search`）**：按关键词、发言人、类型、天数检索过往群聊，支持 `around_id` 调取上下文；
+  - **统一收藏夹（`saved/index.jsonl`）**：`group save-item` 支持直接传群 `message_id` 一键收藏群里的图片/贴纸/视频/语音/文件/链接/金句，也支持收藏外部链接/图片，由 `group saved` 随时检索、`stage-photo` 复发，完全不占 `MEMORY.md` 常驻上下文。
 - **独立定时成长（可选，默认关闭）**：按北京时间错峰（`03:xx`）回顾本机可信记忆，默认先生成待审提案、白天一次性提醒本人确认后再原子写入 `~/SOUL.md` 末尾受控区块，支持最近 6 次字节级撤回。
 - **常驻记忆安全整理与归档（可选，默认关闭）**：只动 `~/MEMORY.md`，与成长自动错夜（周日 `04:xx`），超阈值才触发、核心白名单永不归档、单次瘦身上限 30%、只归档不删除并留索引指针、逐行 `unified_diff` 预览确认、72 小时过期作废与最近 6 次撤回。
 
@@ -53,7 +58,7 @@
 ```bash
 # 下载最新 Release 并解压（请对照 Release 页核对 SHA-256）
 mkdir -p ~/workspace/custom-skills
-curl -fsSL https://github.com/zimu2356/muse-telegram/releases/latest/download/muse-telegram-2.3.0.zip -o /tmp/muse-telegram.zip
+curl -fsSL https://github.com/zimu2356/muse-telegram/releases/latest/download/muse-telegram-2.4.0.zip -o /tmp/muse-telegram.zip
 unzip -o /tmp/muse-telegram.zip -d ~/workspace/custom-skills/
 
 # 进入技能目录运行四套离线自测（全绿后再切换）
@@ -121,7 +126,7 @@ echo '{"names":["我的称呼"],"min_seconds":1.0,"max_seconds":6.0,"previews":t
   echo '{}' | python3 -B scripts/group.py voice-test
   ```
   返回 `voice_ok` 后，回复时加 `"speak":true` 即可一步合成、转 Opus 并发送语音气泡。
-- **入群语音自动转文字（STT）**：支持本地/SSH HTTP ASR 或本机 `whisper-cli`，详见 [references/io.md](references/io.md)。
+- **入群语音自动转文字（STT 一键配）**：运行 `echo '{}' | python3 -B scripts/group.py stt-auto` 自动探测本机 Whisper；若转写服务与语音同机，只需 `echo '{"endpoint":"http://127.0.0.1:8768/v1/audio/transcriptions"}' | python3 -B scripts/group.py stt-auto` 即可自动复用 `voice.json` 的 SSH 主机和私钥，并用 `group stt-test` 离线实测，详见 [references/io.md](references/io.md)。
 - **独立定时成长（写前提案确认）**：
   ```bash
   echo '{}' | python3 -B scripts/growth.py enable
@@ -145,11 +150,16 @@ echo '{"names":["我的称呼"],"min_seconds":1.0,"max_seconds":6.0,"previews":t
 | `group check-link` | 无锁 | 发前单独核验 1–3 条链接是否可打开 |
 | `group stage-photo` | 无锁 | 从公开 URL、工作区或已收藏 `saved_id` 安全暂存图片，可选 `save:true` + `note`/`tags` 收藏 |
 | `group stage-voice` | 无锁 | 将本地 WAV/MP3/M4A/FLAC/OGG 自动转为 Telegram Opus 语音 |
-| `group make-sticker` | 无锁 | 将生图结果、公开图或收藏图转为 512×512 `.webp` 静态表情包并存入个人表情包库 |
+| `group typing` | 无锁 | 立即在群里显示“正在输入 / 录语音 / 发图 / 选贴纸...”状态 |
+| `group delete` / `edit` | 无锁 | 撤回或编辑本账号刚发出的群消息（不传 `message_id` 默认最新一条） |
+| `group pin` / `unpin` | 无锁 | 置顶或取消置顶指定群消息（需 Bot 具备群置顶权限） |
+| `group search` | 无锁 | 按关键词、发言人、类型、天数检索本地归档群历史，支持 `around_id` 调上下文 |
+| `group make-sticker` | 无锁 | 将生图结果、公开图或收藏图（可选配字 `caption`）转为 512×512 `.webp` 贴纸入库 |
 | `group save-sticker` | 无锁 | 顺手收藏本群收到的 Telegram 表情包（按群 `message_id`） |
 | `group stickers` | 无锁 | 按关键词/标签搜索或列出自己保存的表情包（供 `reply` 传 `sticker_id` 发出） |
-| `group save-item` | 无锁 | 随手收藏链接或图片到 `saved/index.jsonl`（不发群、不占 `MEMORY.md`） |
-| `group saved` | 无锁 | 按关键词、标签或类型（`photo`/`link`/`sticker`）检索个人收藏夹 |
+| `group save-item` | 无锁 | 一键收藏群消息（`message_id`）或外部链接/图片到 `saved/`（不发群、不占 `MEMORY.md`） |
+| `group saved` | 无锁 | 按关键词、标签或类型检索个人收藏夹 |
+| `group stt-auto` / `stt-test` | 持锁/无锁 | 一键探测或复用 `voice.json` 配置入群语音转文字，并离线实测 |
 | `group voice-test` | 无锁 | 离线端到端测试 TTS 合成与转码（不发群消息） |
 | `group pause` / `resume` | 无锁/持锁 | 暂停或恢复守群监听 |
 | `rollback.py backup` / `restore` | — | 升级前备份旧目录、异常时一键回退（不动数据与凭据） |

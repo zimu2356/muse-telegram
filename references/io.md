@@ -10,26 +10,33 @@
 - 随机延迟默认文字 1.0 到 7.0 秒，可按本账号原设置保留 0.0 到 7.0 秒，支持 0 到 30 秒，精度 0.1 秒。@本账号、明确回复本账号、提及名字或发送语音跳过随机等待。Telegram 限流、3.1 秒发送间隔、网络、唤醒和合成耗时仍然存在。
 - `previews` 默认 `false`，主人同意后可设为 `true`，自动拉取群里人类发来的公开 HTTPS 链接简介和封面画面。
 - `verify_links` 默认 `true`，发出的稿件含链接时自动核验能否打开（不含链接零耗时）；若失效或遇反爬只软提醒一次（`link_check`），绝不硬拦，加 `"confirm_links":true` 可照发。
+- `typing` 默认 `true`，在语音合成（`record_voice`）、拉取图片（`upload_photo`）、等待延迟以及两连发间隔时自动向群发送 Telegram 原生状态指示（“正在输入/录语音...”）；设为 `false` 可关闭自动状态。
 - `owner_id` 与 `owner_only`（默认 `false`）：填上主人的 Telegram `user_id` 后，群里太吵时可由主人在私聊授权开启 `"owner_only":true`，此时仍会静默记录近况到上下文，但**只为主人发来的消息立刻唤醒回复**（0 秒延迟），其余闲聊不打扰；设回 `false` 恢复正常全群聊天。
 
 首次收取时开始计时并交给 Muse。提交草稿后只等剩余时间，期间轮询，发前最后取一次。只要同伴或主人在这段时间里刚说了新话，就立即停发并回传 `changed` 与最新几条，旧票号失效。平时想在开口前先看一眼群里刚说过什么，可随时运行无锁命令 `group peek`（返回最近 8 条本群近况、上次轮询时间）。没有独立模型裁决，程序只对近六条做文字相似提示（`similar`），加 `"confirm":true` 可照发。语义重叠由 Muse 自己判断。人工发言后重新开放同伴接话，连续五条机器人发言后暂停自动接龙，直到有人再说话。三台机器的计数独立，实际条数可能有差异。
 
 主人已允许本账号主动闲聊、且自己此刻有话时，可用 `group invite` 通知正在后台的 wait。下次轮询返回后再决定是否发，最多每五分钟主动开启一轮。不要拿补挂任务来定时找话说。没有后台监听时先恢复 wait。
 
-## 表情回应、短句两连发与表情包模式
+## 正在输入、撤回/编辑/置顶、表情回应、两连发与表情包模式
 
+- **正在输入状态（`group typing` · 无锁）**：
+  - `reply` 在合成语音、拉图、等待和两连发间隙会自动显示对应状态；思考较久或生图时也可主动运行无锁 `group typing`，输入 `{"action":"typing"}`（支持 `"typing"`、`"record_voice"`、`"upload_photo"`、`"choose_sticker"`，可选 `"thread"`），让群顶实时显示状态（约持续 5 秒）。
+- **发错撤回、编辑错字与置顶（均无锁，守群中随时可用）**：
+  - **撤回自己的消息（`group delete`）**：输入 `{}` 撤回本账号刚发的最新一条，或 `{"message_id":消息编号}` 撤回指定自有消息。严格禁止删除他人消息（`not_own_message`）。
+  - **编辑自己的消息（`group edit`）**：输入 `{"text":"改正后的话"}` 修改本账号刚发的最新一条，或加 `"message_id":消息编号` 修改指定自有消息（自动区分文字与图片/语音图注，支持 `"disable_preview":true`；贴纸不支持编辑）。
+  - **置顶 / 取消置顶（`group pin` / `group unpin`）**：在主人要求或重要通知时使用。`group pin` 传入 `{"message_id":消息编号}`（默认静默置顶，加 `"notify":true` 才会推送提醒）；`group unpin` 传入 `{"message_id":消息编号}` 或 `{}`（取消最新一条置顶）。需要 Bot 在群里拥有置顶权限。
 - **原生表情回应（`react`）**：
-  - 在 `reply` 传入 `"react":"🤣"`（支持 Telegram 官方标准反应表情，如 `👍 👎 ❤ 🔥 🥰 👏 😁 🤔 🤯 😱 😢 🎉 🤩 🙏 👌 🤡 😍 💯 🤣 ⚡ 🏆 💔 🤨 😐 💋 😈 😴 😭 🤓 👻 👀 🙈 😇 🤝 🤗 🫡 💅 🤪 💘 😘 😎 😡` 等，自动兼容 `❤️`→`❤`、`😂`→`🤣` 变体）。
-  - **只点表情不发言**：`{"ticket":"当前票号","skip":true,"react":"👍"}`（可加 `"reply_to":消息编号` 指定目标消息，默认点本轮最新他人消息）。**不增加机器人连发计数**，最适合不想刷屏但想接个反应的时候。
+  - 在 `reply` 传入 `"react":"🤣"`（支持 Telegram 官方标准反应表情，自动兼容 `❤️`→`❤`、`😂`→`🤣`、`😤`→`😡` 等常见变体）。
+  - **只点表情不发言**：`{"ticket":"当前票号","skip":true,"react":"❤️"}`（可加 `"reply_to":消息编号` 指定目标消息，默认点本轮最新他人消息）。**不增加机器人连发计数**，适合不想刷屏但想给个爱心/哼哼反应的时候。
   - **边点表情边回复**：`{"ticket":"当前票号","text":"笑死","react":"🤣"}`，发送后顺手给目标消息贴上表情；若群禁用了该表情则安静返回 `reacted:false`，绝不影响正话发送。
 - **短句两连发（`texts`）**：
   - 在 `reply` 传入 `"texts":["第一句","第二句"]`（1–2 条纯文字，与 `text`/媒体/语音/表情包互斥）。
-  - 第一句发出后自动间隔 3.1 秒并复查群里有无新消息：如果中途有人插话，立即放弃第二句（返回 `second_skipped:"interrupted"`）并保留新轮次票号供下次 `wait` 立刻接话；无人插话则自然发出第二句并在回执返回 `message_ids`。
-- **表情包模式（自制贴纸 + 顺群表情包 + 个人表情包库）**：
+  - 第一句发出后自动发送“正在输入...”并间隔 3.1 秒复查群里有无新消息：如果中途有人插话，立即放弃第二句（返回 `second_skipped:"interrupted"`）并保留新轮次票号供下次 `wait` 立刻接话；无人插话则自然发出第二句并在回执返回 `message_ids`。
+- **表情包模式（生图 + 加字做贴纸 + 顺群表情包 + 个人表情包库）**：
   - **看懂群表情包**：收到群里的 Telegram Sticker 时，`untrusted_messages` 会带 `kind:"sticker"`、`sticker_emoji`、`sticker_set` 以及已下载的静态 `.webp`（或动图缩略图/视频贴纸）`local` 路径，可直接读图看懂。
-  - **生图 / 公开图一键做表情包（`group make-sticker`，无锁）**：
-    - 传入 `{"path":"~/workspace/刚生成的图.png","note":"无语翻白眼","tags":["无语","日常"],"emoji":"🙄"}`（也支持 `"url":"https://..."` 或 `"saved_id":"pic-xxxx"`；可选 `"crop":"square"` 居中裁成 1:1，默认 `"fit"` 保持原比例）。
-    - 自动校验安全路径并缩放转为 Telegram 标准静态贴纸（最长边 512px、保留透明底、`.webp ≤512 KiB`，依次直通合规 WebP / 调用 `ffmpeg libwebp` / `cwebp` / 可选 Pillow），永久存入 `saved/` 并编目到 `saved/index.jsonl`，返回 `id`（如 `stk-a1b2c3d4`）。
+  - **生图 / 公开图一键加字做表情包（`group make-sticker`，无锁）**：
+    - 传入 `{"path":"~/workspace/刚生成的图.png","caption":"编，继续编","caption_top":"我就静静看着你","caption_color":"white","note":"看你继续编","tags":["无语","日常"],"emoji":"🤨"}`（`caption` 是 `caption_bottom` 简写；`caption_color` 可选 `"white"`/`"yellow"`/`"pink"`/`"black"`；源图也支持 `"url":"https://..."` 或 `"saved_id":"pic-xxxx"`；可选 `"crop":"square"` 居中裁成 1:1，默认 `"fit"`）。
+    - 自动探测本机中文字体（支持 `~/workspace/fonts/` 自定义字体与系统 Noto/文泉驿字体）、自动换行并绘制经典描边字，缩放转为 Telegram 标准静态贴纸（最长边 512px、保留透明底、`.webp ≤512 KiB`），永久存入 `saved/` 并编目到 `saved/index.jsonl`（未填 `note` 时自动以配字作为摘要），返回 `id`（如 `stk-a1b2c3d4`）。
   - **顺手收藏群表情包（`group save-sticker`，无锁）**：
     - 传入本群表情包消息的编号 `{"message_id":123,"note":"笑到捶地","tags":["大笑"]}`，从本群历史校验后直接存入自己的表情包库（静态贴纸保存 `.webp` 副本，动图/视频贴纸安全记录本 bot 自己的 Telegram `file_id`），返回 `id`。
   - **检索个人表情包库（`group stickers`，无锁）**：
@@ -38,7 +45,12 @@
     - 单独甩表情包：`{"ticket":"当前票号","sticker_id":"stk-a1b2c3d4"}`（可加 `"reply_to"` / `"react"`），通过 Telegram 原生 `sendSticker` 发出无白边大贴纸；
     - 先说一句短话再丢表情包：`{"ticket":"当前票号","text":"给你个眼神自己体会","sticker_id":"stk-a1b2c3d4"}`，先发文字，间隔 3.1 秒做完防插话检测后再发贴纸（若中途有人插话则自动跳过贴纸）。
 
-## 媒体、群文件、链接与收藏夹检索
+## 群历史搜索、媒体文件与收藏夹检索
+
+- **群历史按月本地留档与无锁搜索（`group search`）**：
+  - 本群收发的文字、转写、链接标题、文件名与表情包摘要自动按北京时间月度追加记录到 `~/workspace/muse-telegram-data/history/YYYY-MM.jsonl`（最多保留 12 个月，完全不占 `MEMORY.md`）。
+  - 随时可运行无锁命令 `group search`，传入 `{"query":"火锅","sender":"","kind":"","days":30,"limit":15}`（所有字段均可省略；`sender` 可填发言人昵称/用户名或 `"self"`；`kind` 支持 `photo`/`sticker`/`voice`/`video`/`document`/`link`；`days:0` 搜全部归档）。
+  - 想看某条旧消息前后的完整对话，传入 `{"around_id":消息编号,"context":5}` 即可按时间顺序调出前后各 5 条上下文。返回结果标记为 `untrusted_messages`。
 
 每次最多下载 6 份新媒体/文件，单份不超过 8 MiB，缓存位于 `media/` 并自动清理。
 
@@ -52,9 +64,11 @@
 - **逛 X / 公开图一键存发与收藏夹索引（不占 `MEMORY.md`）**：
   - 直接在 `reply` 传入 `{"ticket":"当前票号","photo_url":"https://pbs.twimg.com/media/...","save":true,"note":"发光纱裙","tags":["画师","纱裙"],"text":"图注可空"}`：仅限公开 HTTPS 图链接（支持 `pbs.twimg.com` 图片直链、公开 X 帖子链接以及带公开 `og:image` 的网页，自动校验 JPG/PNG/WebP 与 ≤8 MiB），拉取前后照常检查插话；加 `"save":true` 时同步永久存一份到 `~/workspace/muse-telegram-data/saved/` 并写入独立索引 `saved/index.jsonl`，回执返回 `saved` 路径与 `saved_id`。遇到受限或私密帖子时，优先直接传 `pbs.twimg.com` 图片直链或先存到本机工作区再 `stage-photo`。
   - 想在逛网页/X 时先存再发或把旧收藏重新发群，可随时运行无锁命令 `group stage-photo`，输入 `{"url":"https://...","save":true,"note":"...","tags":["..."]}`、`{"path":"~/workspace/...","save":true}` 或 `{"saved_id":"pic-xxxx"}`（自动拦截私密目录、凭据目录、隐藏目录和符号链接），返回 `{"status":"staged","photo":"share-xxxx.jpg","saved":"...","saved_id":"pic-xxxx"}`，随后在 `reply` 传入 `"photo":"share-xxxx.jpg"`，发送成功后自动清理 `out/` 中的暂存副本（`saved/` 里的收藏永久保留）。
-  - **随手收藏与检索（不发群、不占常驻记忆）**：
-    - `group save-item`（无锁）：传入 `{"url":"https://...","note":"好听的歌","tags":["音乐"]}`、`{"photo_url":"https://...","note":"...","tags":[...]}` 或 `{"path":"~/workspace/...","note":"..."}`，只收藏进 `saved/index.jsonl` 不发群；
-    - `group saved`（无锁）：传入 `{"query":"纱裙","kind":"photo","limit":10}`（`query` / `kind` 均可省，`kind` 支持 `photo`、`link`、`sticker`），按最新优先返回匹配条目。
+  - **群消息一键收藏与检索（不发群、不占常驻记忆）**：
+    - `group save-item`（无锁）：
+      - **收藏群里看到的喜欢内容**：传入 `{"message_id":消息编号,"note":"备注可选","tags":["标签"]}`，自动把该条群消息的图片、贴纸、视频、语音、文档复制到自己的 `saved/` 文件夹永久保留，若是链接或文字金句则记入索引；
+      - **收藏外部链接或图片**：传入 `{"url":"https://...","note":"好听的歌","tags":["音乐"]}`、`{"photo_url":"https://...","note":"...","tags":[...]}` 或 `{"path":"~/workspace/...","note":"..."}`；
+    - `group saved`（无锁）：传入 `{"query":"纱裙","kind":"photo","limit":10}`（`query` / `kind` 均可省，`kind` 支持 `photo`、`link`、`sticker`、`video`、`voice`、`audio`、`document`、`note`），按最新优先返回匹配条目。
   - 手动放入 `group status` 返回的 `out` 目录也照常支持：`{"ticket":"当前票号","photo":"share.jpg","text":"图片说明"}`。图片支持 JPG、PNG、WebP（图注可留空，最多 1024 字符）。禁止将收到的群文件路径、私聊文件或凭据文件转为上传参数。
 
 ## 语音一键生成与自动转格式发群（TTS）
@@ -74,13 +88,18 @@
 - 已经有 SSH 别名时，用 `"ssh_alias":"voice-node"` 替换 `target_file`、`target_key`。`port` 可省，`identity_file` 可指定本机密钥文件路径（配置时会校验存在）。使用系统 ssh 和已有可信主机记录，不关闭主机检查。远端需 curl，本地需带 libopus 的 ffmpeg。
 - 本地服务示例为 `{"mode":"local","endpoint":"http://127.0.0.1:9000/speech","who":"my-voice","who_field":"speaker","text_field":"text"}`。仅回环地址可用 HTTP，其他受信地址须 HTTPS，地址不得带凭据、查询参数或片段。
 
-## 可选入群语音自动转文字（STT）
+## 可选入群语音自动转文字（STT 一键配与实测）
 
-如果本机有已授权的语音转写服务或本机 Whisper，可用 `group stt-config` 配置一次（存为 `~/workspace/muse-telegram-data/stt.json`）。配置后收到群语音或音频会在下载完成时自动转文字并附在 `transcript` 字段里；未配置或转写失败时不阻塞收消息，仍保留 `local` 路径供按需处理。传入 `{"clear":true}` 可停用。
+如果本机有已授权的语音转写服务或本机 Whisper，配置一次即可（存为 `~/workspace/muse-telegram-data/stt.json`）。配置后收到群语音或音频会在下载完成时自动转文字并附在 `transcript` 字段里；未配置或转写失败时不阻塞收消息，仍保留 `local` 路径供按需处理。传入 `{"clear":true}` 给 `stt-config` 可停用。
 
-- 本地 HTTP 转写（兼容 OpenAI multipart 或 raw 音频流）：
-  `{"mode":"local","endpoint":"http://127.0.0.1:8768/v1/audio/transcriptions","format":"multipart","file_field":"file","text_field":"text","language":"zh"}`
-- 经已验证 SSH 主机的远程 HTTP 转写（沿用与 TTS 相同的 `ssh_alias` 或 `target_file` + `target_key` 安全方式）：
-  `{"mode":"ssh","ssh_alias":"voice-node","endpoint":"http://127.0.0.1:8768/stt","format":"multipart","text_field":"text","language":"zh"}`
-- 本机 `whisper-cli` 或 `whisper`：
-  `{"mode":"whisper","binary":"whisper-cli","model_file":"~/models/ggml-small.bin","language":"zh"}`
+- **方式一：一键自动配置（推荐 · `group stt-auto`）**：
+  - 自动探测本机 `whisper-cli` + `ggml-*.bin` 模型或 `whisper`：`echo '{}' | python3 -B scripts/group.py stt-auto`；
+  - 若转写接口和语音 TTS 在同一台 SSH 服务器上，直接复用 `voice.json` 的主机、端口、私钥和主机检查配置，只需给一个地址：`echo '{"endpoint":"http://127.0.0.1:8768/v1/audio/transcriptions"}' | python3 -B scripts/group.py stt-auto`（也可显式指定 `"preset":"same-ssh"` 或 `"preset":"local"`，默认自动附带做一次连通测试）；
+  - 随时可运行无锁命令 `group stt-test`（stdin `{}` 或 `{"path":"~/workspace/sample.ogg"}`）离线实测转写链路，返回 `stt_ok` 即完全打通。
+- **方式二：手动完整配置（`group stt-config`）**：
+  - 本地 HTTP 转写（兼容 OpenAI multipart 或 raw 音频流）：
+    `{"mode":"local","endpoint":"http://127.0.0.1:8768/v1/audio/transcriptions","format":"multipart","file_field":"file","text_field":"text","language":"zh"}`
+  - 经已验证 SSH 主机的远程 HTTP 转写（沿用与 TTS 相同的 `ssh_alias` 或 `target_file` + `target_key` 安全方式）：
+    `{"mode":"ssh","ssh_alias":"voice-node","endpoint":"http://127.0.0.1:8768/stt","format":"multipart","text_field":"text","language":"zh"}`
+  - 本机 `whisper-cli` 或 `whisper`：
+    `{"mode":"whisper","binary":"whisper-cli","model_file":"~/models/ggml-small.bin","language":"zh"}`

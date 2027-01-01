@@ -5,13 +5,21 @@ import re
 import secrets
 import shlex
 import shutil
+import struct
 import subprocess
 import tempfile
 from urllib.parse import urlsplit
 from transport import Failure
 from media import LIMIT
 
-AUDIO_MIME = {'.ogg': 'audio/ogg', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4'}
+AUDIO_MIME = {'.ogg': 'audio/ogg', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav'}
+WHISPER_MODEL_DIRS = (
+    '~/models',
+    '~/workspace/models',
+    '~/whisper.cpp/models',
+    '/opt/whisper',
+    '/usr/local/share/whisper',
+)
 
 
 def literal_var(path, key, value_re, err):
@@ -293,3 +301,127 @@ def transcribe(root, audio_path):
         raise
     except Exception:
         raise Failure('stt_unavailable') from None
+
+
+def silent_wav_bytes(duration_ms=300, rate=16000):
+    samples = int(rate * duration_ms / 1000)
+    data_size = samples * 2
+    hdr = struct.pack('<4sI4s4sIHHIIHH4sI',
+                      b'RIFF', 36 + data_size, b'WAVE',
+                      b'fmt ', 16, 1, 1, rate, rate * 2, 2, 16,
+                      b'data', data_size)
+    return hdr + (b'\x00\x00' * samples)
+
+
+def find_whisper_model():
+    pref = ('small', 'medium', 'base', 'tiny', 'large')
+    found = []
+    for d in WHISPER_MODEL_DIRS:
+        p = Path(d).expanduser()
+        if p.is_dir() and not p.is_symlink():
+            for f in sorted(p.glob('ggml-*.bin')):
+                if f.is_file() and not f.is_symlink():
+                    found.append(f)
+    if not found:
+        return None
+    for tag in pref:
+        for f in found:
+            if tag in f.name.lower():
+                return f
+    return found[0]
+
+
+def test_stt(root, audio_path=None):
+    stt_file = root / 'stt.json'
+    if not stt_file.is_file():
+        raise Failure('stt_config_missing')
+    cfg = json.loads(stt_file.read_text('utf-8'))
+    validate_stt(cfg)
+    if audio_path:
+        text = transcribe(root, Path(audio_path))
+    else:
+        with tempfile.TemporaryDirectory() as td:
+            wav = Path(td) / 'probe.wav'
+            wav.write_bytes(silent_wav_bytes())
+            text = transcribe(root, wav)
+    return dict(status='stt_ok', mode=cfg['mode'], transcript=text)
+
+
+def auto_stt(root, opts):
+    """One-click STT setup: auto-detect local whisper or inherit SSH settings from voice.json."""
+    opts = opts if isinstance(opts, dict) else {}
+    preset = opts.get('preset', '')
+    if preset not in ('', 'auto', 'whisper', 'same-ssh', 'local'):
+        raise Failure('stt_config')
+    lang = opts.get('language', 'zh')
+    voice_cfg = None
+    vf = root / 'voice.json'
+    if vf.is_file():
+        try:
+            voice_cfg = json.loads(vf.read_text('utf-8'))
+        except Exception:
+            voice_cfg = None
+    voice_is_ssh = isinstance(voice_cfg, dict) and voice_cfg.get('mode', 'ssh') == 'ssh'
+    endpoint = opts.get('endpoint', '').strip() if isinstance(opts.get('endpoint'), str) else ''
+
+    cfg = None
+    if preset == 'same-ssh' or (preset in ('', 'auto') and endpoint and voice_is_ssh):
+        if not voice_is_ssh:
+            raise Failure('voice_config_missing')
+        if not endpoint:
+            raise Failure('stt_endpoint')
+        if not shutil.which('ssh'):
+            raise Failure('missing_stt_tool')
+        cfg = {'mode': 'ssh', 'endpoint': endpoint, 'format': opts.get('format', 'multipart'), 'language': lang}
+        for k in ('ssh_alias', 'target_file', 'target_key', 'identity_file', 'identity_key',
+                  'ssh_user', 'port', 'host_key_checking'):
+            if k in voice_cfg:
+                cfg[k] = voice_cfg[k]
+        for k in ('file_field', 'text_field', 'model'):
+            if k in opts:
+                cfg[k] = opts[k]
+    elif preset == 'local' or (preset in ('', 'auto') and endpoint):
+        if not endpoint:
+            raise Failure('stt_endpoint')
+        if not shutil.which('curl'):
+            raise Failure('missing_stt_tool')
+        cfg = {'mode': 'local', 'endpoint': endpoint, 'format': opts.get('format', 'multipart'), 'language': lang}
+        for k in ('file_field', 'text_field', 'model'):
+            if k in opts:
+                cfg[k] = opts[k]
+    else:
+        # Whisper auto-detect (preset in ('', 'auto', 'whisper'))
+        wcli = shutil.which('whisper-cli')
+        wpy = shutil.which('whisper')
+        model_file = opts.get('model_file')
+        if wcli:
+            mf = Path(model_file).expanduser() if isinstance(model_file, str) and model_file.strip() else find_whisper_model()
+            if mf and mf.is_file():
+                cfg = {'mode': 'whisper', 'binary': 'whisper-cli', 'model_file': str(mf), 'language': lang}
+        if cfg is None and wpy:
+            cfg = {'mode': 'whisper', 'binary': 'whisper', 'model': opts.get('model', 'small'), 'language': lang}
+        if cfg is None:
+            if preset == 'whisper':
+                raise Failure('stt_model_missing' if wcli else 'missing_stt_tool')
+            return dict(
+                status='needs_endpoint' if voice_is_ssh else 'needs_config',
+                whisper_found=False,
+                voice_ssh_detected=voice_is_ssh,
+                hint=('same-ssh' if voice_is_ssh else 'local_or_whisper'),
+            )
+    validate_stt(cfg)
+    tmp = root / 'stt.tmp'
+    tmp.write_text(json.dumps(cfg), 'utf-8')
+    tmp.replace(root / 'stt.json')
+    out = dict(status='stt_configured', mode=cfg['mode'], language=cfg.get('language', ''))
+    if cfg['mode'] == 'whisper':
+        out['binary'] = cfg['binary']
+    else:
+        out['endpoint'] = cfg['endpoint']
+    if opts.get('test', True) is True:
+        try:
+            test_stt(root)
+            out['test'] = 'stt_ok'
+        except Failure as ex:
+            out['test'] = str(ex.code)
+    return out
