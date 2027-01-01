@@ -16,7 +16,29 @@
 
 主人已允许本账号主动闲聊、且自己此刻有话时，可用 `group invite` 通知正在后台的 wait。下次轮询返回后再决定是否发，最多每五分钟主动开启一轮。不要拿补挂任务来定时找话说。没有后台监听时先恢复 wait。
 
-## 媒体、群文件、链接与一键存发图
+## 表情回应、短句两连发与表情包模式
+
+- **原生表情回应（`react`）**：
+  - 在 `reply` 传入 `"react":"🤣"`（支持 Telegram 官方标准反应表情，如 `👍 👎 ❤ 🔥 🥰 👏 😁 🤔 🤯 😱 😢 🎉 🤩 🙏 👌 🤡 😍 💯 🤣 ⚡ 🏆 💔 🤨 😐 💋 😈 😴 😭 🤓 👻 👀 🙈 😇 🤝 🤗 🫡 💅 🤪 💘 😘 😎 😡` 等，自动兼容 `❤️`→`❤`、`😂`→`🤣` 变体）。
+  - **只点表情不发言**：`{"ticket":"当前票号","skip":true,"react":"👍"}`（可加 `"reply_to":消息编号` 指定目标消息，默认点本轮最新他人消息）。**不增加机器人连发计数**，最适合不想刷屏但想接个反应的时候。
+  - **边点表情边回复**：`{"ticket":"当前票号","text":"笑死","react":"🤣"}`，发送后顺手给目标消息贴上表情；若群禁用了该表情则安静返回 `reacted:false`，绝不影响正话发送。
+- **短句两连发（`texts`）**：
+  - 在 `reply` 传入 `"texts":["第一句","第二句"]`（1–2 条纯文字，与 `text`/媒体/语音/表情包互斥）。
+  - 第一句发出后自动间隔 3.1 秒并复查群里有无新消息：如果中途有人插话，立即放弃第二句（返回 `second_skipped:"interrupted"`）并保留新轮次票号供下次 `wait` 立刻接话；无人插话则自然发出第二句并在回执返回 `message_ids`。
+- **表情包模式（自制贴纸 + 顺群表情包 + 个人表情包库）**：
+  - **看懂群表情包**：收到群里的 Telegram Sticker 时，`untrusted_messages` 会带 `kind:"sticker"`、`sticker_emoji`、`sticker_set` 以及已下载的静态 `.webp`（或动图缩略图/视频贴纸）`local` 路径，可直接读图看懂。
+  - **生图 / 公开图一键做表情包（`group make-sticker`，无锁）**：
+    - 传入 `{"path":"~/workspace/刚生成的图.png","note":"无语翻白眼","tags":["无语","日常"],"emoji":"🙄"}`（也支持 `"url":"https://..."` 或 `"saved_id":"pic-xxxx"`；可选 `"crop":"square"` 居中裁成 1:1，默认 `"fit"` 保持原比例）。
+    - 自动校验安全路径并缩放转为 Telegram 标准静态贴纸（最长边 512px、保留透明底、`.webp ≤512 KiB`，依次直通合规 WebP / 调用 `ffmpeg libwebp` / `cwebp` / 可选 Pillow），永久存入 `saved/` 并编目到 `saved/index.jsonl`，返回 `id`（如 `stk-a1b2c3d4`）。
+  - **顺手收藏群表情包（`group save-sticker`，无锁）**：
+    - 传入本群表情包消息的编号 `{"message_id":123,"note":"笑到捶地","tags":["大笑"]}`，从本群历史校验后直接存入自己的表情包库（静态贴纸保存 `.webp` 副本，动图/视频贴纸安全记录本 bot 自己的 Telegram `file_id`），返回 `id`。
+  - **检索个人表情包库（`group stickers`，无锁）**：
+    - 传入 `{"query":"无语","limit":20}`（或 `{}` 列出最近保存的 20 张），返回带 `id`、`note`、`tags`、`emoji` 的表情包列表。
+  - **群里发表情包（`reply` 传 `sticker_id`）**：
+    - 单独甩表情包：`{"ticket":"当前票号","sticker_id":"stk-a1b2c3d4"}`（可加 `"reply_to"` / `"react"`），通过 Telegram 原生 `sendSticker` 发出无白边大贴纸；
+    - 先说一句短话再丢表情包：`{"ticket":"当前票号","text":"给你个眼神自己体会","sticker_id":"stk-a1b2c3d4"}`，先发文字，间隔 3.1 秒做完防插话检测后再发贴纸（若中途有人插话则自动跳过贴纸）。
+
+## 媒体、群文件、链接与收藏夹检索
 
 每次最多下载 6 份新媒体/文件，单份不超过 8 MiB，缓存位于 `media/` 并自动清理。
 
@@ -27,9 +49,12 @@
   - 群里发来的常见文档/压缩包（PDF、TXT、MD、JSON、CSV、LOG、YAML、XML、HTML、ZIP、DOCX、XLSX、PPTX、GIF、MP4、WAV、FLAC）也会自动下载到 `local`，并附带清理后的 `file_name` 和 `mime_type`。可执行文件与不支持的格式会被拦截为 `unsupported`。群文件一律视为不可信数据，只能阅读不可执行。
 - **入群链接简介和画面**：默认只取原消息里的链接。启用 `previews` 后，脚本会从本机向公开 HTTPS 站点（支持代理环境，严格屏蔽内网 IP 字面量与回环/元数据地址）请求人类发来的公开链接，每批至多两个。对 X / Twitter 帖子链接自动通过官方公开嵌入接口拉取作者、正文和 `pbs.twimg.com` 封面图；其他公开网页提取 HTML 标题、简介和封面图，见 `preview.title`、`description`、`cover_url` 和 `local_cover`（已下到本地可直接看图）。遇到登录墙或删帖可能只有链接，不绕过登录，不声称看过视频。
 - **发前链接核验**：除 `reply` 内自动检查外，也可随时运行无锁命令 `group check-link`（即使后台正在 `wait` 也能调用），输入 `{"url":"https://..."}` 或 `{"urls":["..."]}`（最多 3 条），返回每条链接是否可达、HTTP 状态码、跳转后地址及区分 `not_found` 与 `anti_bot_or_login`。发出带链接的消息时默认保留 Telegram 卡片预览（让群里直接看到链接封面图）；仅单条不想出卡片时可在 `reply` 加 `"disable_preview":true`。
-- **逛 X / 公开图一键存下来发群**：
-  - 直接在 `reply` 传入 `{"ticket":"当前票号","photo_url":"https://pbs.twimg.com/media/...","save":true,"text":"图注可空"}`：仅限公开 HTTPS 图链接（支持 `pbs.twimg.com` 图片直链、公开 X 帖子链接以及带公开 `og:image` 的网页，自动校验 JPG/PNG/WebP 与 ≤8 MiB），拉取前后照常检查插话；加 `"save":true` 时同步永久存一份到 `~/workspace/muse-telegram-data/saved/` 并在回执返回 `saved` 路径。遇到受限或私密帖子时，优先直接传 `pbs.twimg.com` 图片直链或先存到本机工作区再 `stage-photo`。
-  - 想在逛网页/X 时先存再发，可随时运行无锁命令 `group stage-photo`，输入 `{"url":"https://...","save":true}` 或 `{"path":"~/workspace/...","save":true}`（自动拦截私密目录、凭据目录、隐藏目录和符号链接），返回 `{"status":"staged","photo":"share-xxxx.jpg","saved":"..."}`，随后在 `reply` 传入 `"photo":"share-xxxx.jpg"`，发送成功后自动清理 `out/` 中的暂存副本（`saved/` 里的收藏永久保留）。
+- **逛 X / 公开图一键存发与收藏夹索引（不占 `MEMORY.md`）**：
+  - 直接在 `reply` 传入 `{"ticket":"当前票号","photo_url":"https://pbs.twimg.com/media/...","save":true,"note":"发光纱裙","tags":["画师","纱裙"],"text":"图注可空"}`：仅限公开 HTTPS 图链接（支持 `pbs.twimg.com` 图片直链、公开 X 帖子链接以及带公开 `og:image` 的网页，自动校验 JPG/PNG/WebP 与 ≤8 MiB），拉取前后照常检查插话；加 `"save":true` 时同步永久存一份到 `~/workspace/muse-telegram-data/saved/` 并写入独立索引 `saved/index.jsonl`，回执返回 `saved` 路径与 `saved_id`。遇到受限或私密帖子时，优先直接传 `pbs.twimg.com` 图片直链或先存到本机工作区再 `stage-photo`。
+  - 想在逛网页/X 时先存再发或把旧收藏重新发群，可随时运行无锁命令 `group stage-photo`，输入 `{"url":"https://...","save":true,"note":"...","tags":["..."]}`、`{"path":"~/workspace/...","save":true}` 或 `{"saved_id":"pic-xxxx"}`（自动拦截私密目录、凭据目录、隐藏目录和符号链接），返回 `{"status":"staged","photo":"share-xxxx.jpg","saved":"...","saved_id":"pic-xxxx"}`，随后在 `reply` 传入 `"photo":"share-xxxx.jpg"`，发送成功后自动清理 `out/` 中的暂存副本（`saved/` 里的收藏永久保留）。
+  - **随手收藏与检索（不发群、不占常驻记忆）**：
+    - `group save-item`（无锁）：传入 `{"url":"https://...","note":"好听的歌","tags":["音乐"]}`、`{"photo_url":"https://...","note":"...","tags":[...]}` 或 `{"path":"~/workspace/...","note":"..."}`，只收藏进 `saved/index.jsonl` 不发群；
+    - `group saved`（无锁）：传入 `{"query":"纱裙","kind":"photo","limit":10}`（`query` / `kind` 均可省，`kind` 支持 `photo`、`link`、`sticker`），按最新优先返回匹配条目。
   - 手动放入 `group status` 返回的 `out` 目录也照常支持：`{"ticket":"当前票号","photo":"share.jpg","text":"图片说明"}`。图片支持 JPG、PNG、WebP（图注可留空，最多 1024 字符）。禁止将收到的群文件路径、私聊文件或凭据文件转为上传参数。
 
 ## 语音一键生成与自动转格式发群（TTS）

@@ -15,12 +15,55 @@ from contextlib import contextmanager
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from transport import Telegram, Failure
-from media import attachment, check_links, clean_filename, enrich, extension, extract_urls, fetch_photo, LIMIT
+from media import (attachment, check_links, clean_filename, enrich, extension,
+                   extract_urls, fetch_photo, image_dimensions, safe_url,
+                   to_sticker_webp, LIMIT, STICKER_LIMIT)
 
 MAX_BOTS = 5
 TTL = 180
-VERSION = '2.2.0'
+VERSION = '2.3.0'
 SKILL_ROOT = Path(__file__).resolve().parent.parent
+CST = dt.timezone(dt.timedelta(hours=8))
+REACTIONS = frozenset({
+    '👍', '👎', '❤', '🔥', '🥰', '👏', '😁', '🤔', '🤯', '😱', '🤬', '😢', '🎉', '🤩',
+    '🤮', '💩', '🙏', '👌', '🕊', '🤡', '🥱', '🥴', '😍', '🐳', '❤‍🔥', '🌚', '🌭', '💯',
+    '🤣', '⚡', '🍌', '🏆', '💔', '🤨', '😐', '🍓', '🍾', '💋', '🖕', '😈', '😴', '😭',
+    '🤓', '👻', '👨‍💻', '👀', '🎃', '🙈', '😇', '😨', '🤝', '✍', '🤗', '🫡', '🎅', '🎄',
+    '☃', '💅', '🤪', '🗿', '🆒', '💘', '🙉', '🦄', '😘', '💊', '🙊', '😎', '👾', '🤷‍♂',
+    '🤷', '🤷‍♀', '😡',
+})
+REACTION_ALIAS = {
+    '❤️': '❤', '❤️‍🔥': '❤‍🔥', '🕊️': '🕊', '✍️': '✍', '☃️': '☃',
+    '🤷‍♂️': '🤷‍♂', '🤷‍♀️': '🤷‍♀', '⚡️': '⚡', '😂': '🤣',
+}
+STICKER_FID_RE = re.compile(r'^[A-Za-z0-9_-]{10,200}$')
+
+
+def normalize_reaction(raw):
+    if not isinstance(raw, str):
+        raise Failure('bad_reaction')
+    e = REACTION_ALIAS.get(raw.strip(), raw.strip())
+    if e not in REACTIONS:
+        stripped = e.replace('\ufe0f', '')
+        if stripped in REACTIONS:
+            e = stripped
+        else:
+            raise Failure('bad_reaction')
+    return e
+
+
+def send_reaction(api, chat_id, target_id, emoji):
+    if not target_id or not emoji:
+        return False
+    try:
+        api('setMessageReaction', {
+            'chat_id': chat_id,
+            'message_id': int(target_id),
+            'reaction': json.dumps([{'type': 'emoji', 'emoji': emoji}], ensure_ascii=False),
+        })
+        return True
+    except Failure:
+        return False
 
 
 def build_hash():
@@ -162,15 +205,34 @@ def row_for(msg, state):
         row['links']=links[:6]
     if media:
         row['kind'], item = media
-        row['_file']=[item['file_id'],item.get('file_size',0)]
-        if item.get('duration') is not None and row['kind'] in ('voice','audio','video'):
-            row['duration']=int(item['duration'])
-        if row['kind']=='document':
-            fname=clean_filename(item.get('file_name',''))
-            if fname:
-                row['file_name']=fname
-            if item.get('mime_type'):
-                row['mime_type']=str(item['mime_type'])[:80]
+        if row['kind'] == 'sticker':
+            if item.get('emoji'):
+                row['sticker_emoji'] = str(item['emoji']).strip()[:16]
+            if item.get('set_name'):
+                row['sticker_set'] = str(item['set_name']).strip()[:64]
+            if item.get('is_animated'):
+                row['sticker_animated'] = True
+            if item.get('is_video'):
+                row['sticker_video'] = True
+            sfid = item.get('file_id', '')
+            if isinstance(sfid, str) and STICKER_FID_RE.fullmatch(sfid):
+                row['sticker_file_id'] = sfid
+            if item.get('is_animated'):
+                thumb = item.get('thumbnail') or item.get('thumb') or {}
+                if thumb.get('file_id'):
+                    row['_file'] = [thumb['file_id'], thumb.get('file_size', 0)]
+            elif item.get('file_id'):
+                row['_file'] = [item['file_id'], item.get('file_size', 0)]
+        else:
+            row['_file']=[item['file_id'],item.get('file_size',0)]
+            if item.get('duration') is not None and row['kind'] in ('voice','audio','video'):
+                row['duration']=int(item['duration'])
+            if row['kind']=='document':
+                fname=clean_filename(item.get('file_name',''))
+                if fname:
+                    row['file_name']=fname
+                if item.get('mime_type'):
+                    row['mime_type']=str(item['mime_type'])[:80]
     return row
 
 
@@ -430,10 +492,26 @@ class Group:
             return dict(status='stale')
         if d.get('ticket')!=turn['ticket']:
             return self.view('changed')
+        react=normalize_reaction(d['react']) if d.get('react') is not None else None
+        target=d.get('reply_to')
+        reply_row=None
+        if target is not None:
+            reply_row=next((r for r in s['history'] if r['id']==target and not r.get('self')),None)
+            if not reply_row:
+                raise Failure('bad_reply_id')
+        turn_id_set=set(turn.get('ids') or [])
+        react_row=reply_row or next(
+            (r for r in reversed(s['history']) if not r.get('self') and (not turn_id_set or r['id'] in turn_id_set)),
+            next((r for r in reversed(s['history']) if not r.get('self')),None)
+        )
         if d.get('skip') is True:
             s.pop('turn')
             self.save()
-            return dict(status='skipped')
+            out_skip=dict(status='skipped')
+            if react is not None:
+                out_skip['reacted']=send_reaction(self.api,s['chat'],react_row['id'] if react_row else None,react)
+            return out_skip
+        raw_texts=d.get('texts')
         raw_text=d.get('text','')
         if not isinstance(raw_text,str):
             raise Failure('text_length')
@@ -441,16 +519,34 @@ class Group:
         photo=d.get('photo')
         photo_url=d.get('photo_url')
         voice_name=d.get('voice')
+        sticker_id=d.get('sticker_id')
         is_photo=bool(photo or photo_url)
         tts=d.get('speak') is True
-        if sum(map(bool,(photo,photo_url,voice_name,tts)))>1:
+        has_texts=raw_texts is not None
+        if has_texts:
+            if not isinstance(raw_texts,list) or not 1<=len(raw_texts)<=2 or not all(isinstance(x,str) for x in raw_texts):
+                raise Failure('text_length')
+            bubbles=[x.strip() for x in raw_texts]
+            if not all(1<=len(x)<=4096 for x in bubbles):
+                raise Failure('text_length')
+            if text or any((photo,photo_url,voice_name,tts,sticker_id)):
+                raise Failure('choose_one_upload')
+            text=bubbles[0]
+        else:
+            bubbles=[]
+        if sum(map(bool,(photo,photo_url,voice_name,tts,sticker_id)))>1:
             raise Failure('choose_one_upload')
         max_len=1024 if (voice_name or is_photo or tts) else 4096
-        min_len=0 if is_photo else 1
-        if not min_len<=len(text)<=max_len:
+        min_len=0 if (is_photo or sticker_id) else 1
+        if not has_texts and not min_len<=len(text)<=max_len:
             raise Failure('text_length')
+        sticker_payload=None
+        sticker_rec=None
+        if sticker_id is not None:
+            sticker_rec,sticker_payload=load_sticker_payload(self.root,sticker_id)
+        save_meta=clean_note_tags(d) if (is_photo and d.get('save') is True) else None
         if s.get('verify_links',True) and not (d.get('confirm_links') is True or turn.get('link_warned')):
-            urls=extract_urls(text)
+            urls=extract_urls('\n'.join(bubbles) if has_texts else text)
             if urls:
                 checked=check_links(urls)
                 if any(not item['ok'] for item in checked):
@@ -485,26 +581,34 @@ class Group:
         self.ensure()
         if not s.get('turn') or s['turn']['ticket']!=d['ticket']:
             return self.view('changed')
-        hits=[r['id'] for r in s['history'][-6:] if text and similar(text,r['text'])]
+        check_texts=bubbles if has_texts else ([text] if text else [])
+        hits=[r['id'] for r in s['history'][-6:] if any(similar(bt,r['text']) for bt in check_texts)]
         if hits and not (d.get('confirm') is True or turn['direct'] or turn.get('warned')):
             turn['warned']=True
             self.save()
             return self.view('similar',similar_ids=hits)
         fields={'chat_id':s['chat']}
-        target=d.get('reply_to')
-        if target is not None:
-            row=next((r for r in s['history'] if r['id']==target and not r.get('self')),None)
-            if not row:
-                raise Failure('bad_reply_id')
+        row=reply_row if reply_row is not None else (s['history'][-1] if s['history'] and turn['ids'] else {})
+        if reply_row is not None:
             fields['reply_parameters']=json.dumps({'message_id':target})
-        else:
-            row=s['history'][-1] if s['history'] and turn['ids'] else {}
         if row.get('thread'):
             fields['message_thread_id']=row['thread']
-        if voice:
+        sticker_only=bool(sticker_payload is not None and not text)
+        if sticker_only:
+            method='sendSticker'
+            send_att=sticker_payload['upload']
+            if sticker_payload['file_id']:
+                fields['sticker']=sticker_payload['file_id']
+            elif sticker_payload.get('emoji'):
+                fields['emoji']=sticker_payload['emoji']
+        elif voice:
+            method='sendPhoto' if is_photo else 'sendVoice'
+            send_att=voice
             if text:
                 fields['caption']=text
         else:
+            method='sendMessage'
+            send_att=None
             fields['text']=text
             if d.get('disable_preview') is True:
                 fields['link_preview_options']='{"is_disabled":true}'
@@ -512,7 +616,7 @@ class Group:
         s['pending_send']=int(self.clock.time())
         self.save()  # Never automatically replay an ambiguous send, even after power loss.
         try:
-            result=self.api('sendPhoto' if is_photo else 'sendVoice' if voice else 'sendMessage',fields,voice)
+            result=self.api(method,fields,send_att)
         except Failure as err:
             if err.code in (400,401,403,429):
                 s.pop('pending_send')
@@ -525,19 +629,92 @@ class Group:
         s.pop('pending_send')
         s['last_send']=self.clock.time()
         s['bots']+=1
+        hist_text=text or ('[sticker]' if sticker_only else '[photo]')
         s['history']=(s['history']+[dict(id=result['message_id'],date=int(self.clock.time()),
-                     text=text or '[photo]',bot=True,self=True,sender_id=s['bot'],name=s['username'])])[-16:]
+                     text=hist_text,bot=True,self=True,sender_id=s['bot'],name=s['username'])])[-16:]
         self.save()
-        saved_path=None
-        if is_photo and voice and d.get('save') is True:
+        out_res=dict(status='sent',message_id=result['message_id'],
+                     voice=bool(voice and not is_photo),photo=is_photo)
+        if sticker_only:
+            out_res['sticker']=True
+            out_res['sticker_id']=sticker_rec['id']
+        # Optional 2nd bubble (2nd text in `texts`, or sticker following `text`) with 3.1s interrupt check
+        followup=None
+        if has_texts and len(bubbles)==2:
+            f2={'chat_id':s['chat'],'text':bubbles[1]}
+            if row.get('thread'):
+                f2['message_thread_id']=row['thread']
+            if d.get('disable_preview') is True:
+                f2['link_preview_options']='{"is_disabled":true}'
+            followup=('sendMessage',f2,None,bubbles[1],False)
+        elif sticker_payload is not None and text:
+            f2={'chat_id':s['chat']}
+            if row.get('thread'):
+                f2['message_thread_id']=row['thread']
+            if sticker_payload['file_id']:
+                f2['sticker']=sticker_payload['file_id']
+            elif sticker_payload.get('emoji'):
+                f2['emoji']=sticker_payload['emoji']
+            followup=('sendSticker',f2,sticker_payload['upload'],'[sticker]',True)
+        if followup is not None:
+            m2,f2,att2,ht2,is_stk2=followup
+            if s['bots']>=MAX_BOTS:
+                out_res['second_skipped']='bot_limit'
+            else:
+                next_due=self.clock.time()+3.1
+                while next_due-self.clock.time()>1.1:
+                    before=self.clock.time()
+                    self.pull(max(0,min(2,int(next_due-before))))
+                    self.ensure()
+                    if 'turn' in s:
+                        break
+                    if self.clock.time()==before:
+                        self.clock.sleep(.1)
+                if 'turn' not in s:
+                    self.clock.sleep(max(0,next_due-self.clock.time()))
+                    self.drain()
+                    self.ensure()
+                if 'turn' in s:
+                    out_res['second_skipped']='interrupted'
+                else:
+                    s['pending_send']=int(self.clock.time())
+                    self.save()
+                    try:
+                        res2=self.api(m2,f2,att2)
+                    except Failure as err:
+                        if err.code in (400,401,403,429):
+                            s.pop('pending_send')
+                            if err.code==429:
+                                s['retry_after']=self.clock.time()+max(1,err.retry)
+                            self.save()
+                            out_res['second_failed']=str(err.code)
+                            res2=None
+                        else:
+                            raise Failure('delivery_unknown') from None
+                    if res2 is not None:
+                        s.pop('pending_send')
+                        s['last_send']=self.clock.time()
+                        s['bots']+=1
+                        s['history']=(s['history']+[dict(id=res2['message_id'],date=int(self.clock.time()),
+                                     text=ht2,bot=True,self=True,sender_id=s['bot'],name=s['username'])])[-16:]
+                        self.save()
+                        out_res['message_ids']=[result['message_id'],res2['message_id']]
+                        if is_stk2:
+                            out_res['sticker']=True
+                            out_res['sticker_id']=sticker_rec['id']
+        if react is not None:
+            out_res['reacted']=send_reaction(self.api,s['chat'],react_row['id'] if react_row else None,react)
+        saved_rec=None
+        if is_photo and voice and save_meta is not None:
+            note,tags=save_meta
             saved_path=save_media_copy(self.root,voice[0],voice[1])
+            saved_rec=append_saved(self.root,'photo',note=note,tags=tags,file_path=saved_path,url=photo_url or '')
+            out_res['saved']=saved_path
+            out_res['saved_id']=saved_rec['id']
         if photo and (photo.startswith('share-') or d.get('cleanup') is True):
             (self.root/'out'/photo).unlink(missing_ok=True)
         if voice_name and (voice_name.startswith('voice-') or d.get('cleanup') is True):
             (self.root/'out'/voice_name).unlink(missing_ok=True)
-        out_res=dict(status='sent',message_id=result['message_id'],voice=bool(voice and not is_photo),photo=is_photo)
-        if saved_path:
-            out_res['saved']=saved_path
         return out_res
 
 
@@ -561,7 +738,7 @@ def check_local_source(root,raw,max_bytes):
 def save_media_copy(root,ext,data):
     saved=root/'saved'
     saved.mkdir(parents=True,exist_ok=True,mode=0o700)
-    stamp=dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime('%Y%m%d-%H%M%S')
+    stamp=dt.datetime.now(CST).strftime('%Y%m%d-%H%M%S')
     dest=saved/(stamp+'-'+secrets.token_hex(4)+ext)
     tmp=saved/(dest.name+'.part')
     tmp.write_bytes(data)
@@ -569,19 +746,270 @@ def save_media_copy(root,ext,data):
     return str(dest)
 
 
-def stage_photo(root,cfg):
-    out=root/'out'
-    out.mkdir(parents=True,exist_ok=True,mode=0o700)
-    has_url,has_path=bool(cfg.get('url')),bool(cfg.get('path'))
-    if has_url==has_path:
-        raise Failure('stage_photo_input')
+def clean_note_tags(cfg):
+    raw_note=cfg.get('note','')
+    if raw_note is None:
+        raw_note=''
+    if not isinstance(raw_note,str):
+        raise Failure('invalid_config')
+    note=re.sub(r'\s+',' ',raw_note).strip()[:120]
+    raw_tags=cfg.get('tags')
+    tags=[]
+    if raw_tags is not None:
+        if not isinstance(raw_tags,list) or len(raw_tags)>6:
+            raise Failure('invalid_config')
+        for item in raw_tags:
+            if not isinstance(item,str):
+                raise Failure('invalid_config')
+            t=re.sub(r'\s+',' ',item).strip()[:24]
+            if t and t not in tags:
+                tags.append(t)
+    return note,tags
+
+
+def clean_sticker_emoji(raw):
+    if raw is None or raw=='':
+        return ''
+    if not isinstance(raw,str):
+        raise Failure('invalid_config')
+    e=raw.strip()
+    if not e or len(e)>8 or re.search(r'[A-Za-z0-9\s]',e):
+        raise Failure('invalid_config')
+    return e
+
+
+def append_saved(root,kind,note='',tags=None,file_path=None,url='',file_id='',emoji='',set_name='',use_file_id=False):
+    saved=root/'saved'
+    saved.mkdir(parents=True,exist_ok=True,mode=0o700)
+    prefix={'photo':'pic-','link':'lnk-','sticker':'stk-'}.get(kind,'itm-')
+    rec=dict(id=prefix+secrets.token_hex(4),
+             time=dt.datetime.now(CST).isoformat(timespec='seconds'),
+             kind=kind)
+    if file_path:
+        rec['file']=str(file_path)
+    if url:
+        rec['url']=str(url)[:1800]
+    if file_id:
+        rec['file_id']=str(file_id)
+    if use_file_id:
+        rec['use_file_id']=True
+    if emoji:
+        rec['emoji']=str(emoji)[:16]
+    if set_name:
+        rec['set_name']=str(set_name)[:64]
+    if note:
+        rec['note']=note
+    if tags:
+        rec['tags']=list(tags)
+    idx=saved/'index.jsonl'
+    with idx.open('a',encoding='utf8') as f:
+        f.write(json.dumps(rec,ensure_ascii=False)+'\n')
+        f.flush()
+        os.fsync(f.fileno())
+    return rec
+
+
+def load_saved(root):
+    idx=root/'saved'/'index.jsonl'
+    if not idx.is_file() or idx.is_symlink():
+        return []
+    out=[]
+    for line in idx.read_text('utf8',errors='replace').splitlines():
+        line=line.strip()
+        if not line:
+            continue
+        try:
+            obj=json.loads(line)
+            if isinstance(obj,dict) and obj.get('id') and obj.get('kind'):
+                out.append(obj)
+        except Exception:
+            continue
+    return out
+
+
+def find_saved(root,item_id):
+    if not isinstance(item_id,str) or not item_id.strip():
+        return None
+    target=item_id.strip()
+    for item in reversed(load_saved(root)):
+        if item.get('id')==target:
+            return item
+    return None
+
+
+def search_saved(root,query='',kind='',limit=10):
+    if kind and kind not in ('photo','link','sticker'):
+        raise Failure('invalid_config')
+    if not isinstance(query,str):
+        raise Failure('invalid_config')
+    try:
+        cap=max(1,min(int(limit),50))
+    except Exception:
+        raise Failure('invalid_config') from None
+    tokens=[t for t in query.strip().lower().split() if t]
+    matches=[]
+    for item in reversed(load_saved(root)):
+        if kind and item.get('kind')!=kind:
+            continue
+        if tokens:
+            hay=' '.join([
+                item.get('id',''), item.get('note',''), ' '.join(item.get('tags') or []),
+                item.get('url',''), item.get('emoji',''), item.get('set_name',''),
+            ]).lower()
+            if not all(tok in hay for tok in tokens):
+                continue
+        matches.append(item)
+        if len(matches)>=cap:
+            break
+    return matches
+
+
+def read_saved_file(root,path_str,max_bytes):
+    if not isinstance(path_str,str) or not path_str.strip():
+        raise Failure('saved_file_missing')
+    saved_dir=(root/'saved').resolve()
+    p=Path(path_str)
+    if p.is_symlink() or not p.is_file() or p.stat().st_nlink!=1 or not 0<p.stat().st_size<=max_bytes:
+        raise Failure('saved_file_missing')
+    real=p.resolve()
+    if saved_dir not in real.parents:
+        raise Failure('saved_file_missing')
+    return real.read_bytes()
+
+
+def load_sticker_payload(root,sticker_id):
+    rec=find_saved(root,sticker_id)
+    if not rec or rec.get('kind')!='sticker':
+        raise Failure('bad_sticker_id')
+    if rec.get('file') and not rec.get('use_file_id'):
+        try:
+            data=read_saved_file(root,rec['file'],STICKER_LIMIT)
+        except Failure:
+            raise Failure('bad_sticker_id') from None
+        if extension(data)!='.webp':
+            raise Failure('bad_sticker_id')
+        return rec,dict(upload=('.webp',data),file_id=None,emoji=rec.get('emoji',''))
+    fid=rec.get('file_id','')
+    if isinstance(fid,str) and STICKER_FID_RE.fullmatch(fid):
+        return rec,dict(upload=None,file_id=fid,emoji='')
+    raise Failure('bad_sticker_id')
+
+
+def make_sticker(root,cfg):
+    has_url,has_path,has_saved=bool(cfg.get('url')),bool(cfg.get('path')),bool(cfg.get('saved_id'))
+    if sum((has_url,has_path,has_saved))!=1:
+        raise Failure('make_sticker_input')
+    note,tags=clean_note_tags(cfg)
+    emoji=clean_sticker_emoji(cfg.get('emoji',''))
+    crop=cfg.get('crop','fit')
     if has_url:
-        ext,data=fetch_photo(cfg['url'])
+        _,data=fetch_photo(cfg['url'])
+    elif has_path:
+        try:
+            data=check_local_source(root,cfg['path'],LIMIT)
+        except Failure as ex:
+            raise Failure('photo_path_blocked' if ex.code=='source_path_blocked' else 'photo_path') from None
+    else:
+        src_rec=find_saved(root,cfg['saved_id'])
+        if not src_rec or not src_rec.get('file'):
+            raise Failure('saved_not_found')
+        data=read_saved_file(root,src_rec['file'],LIMIT)
+    webp,w,h=to_sticker_webp(data,crop=crop)
+    saved_path=save_media_copy(root,'.webp',webp)
+    rec=append_saved(root,'sticker',note=note,tags=tags,file_path=saved_path,
+                     url=(cfg['url'] if has_url else ''),emoji=emoji)
+    res=dict(status='ok',id=rec['id'],file=saved_path,size=len(webp),width=w,height=h)
+    if emoji:
+        res['emoji']=emoji
+    if note:
+        res['note']=note
+    if tags:
+        res['tags']=tags
+    return res
+
+
+def save_sticker_from_group(root,cfg):
+    mid=cfg.get('message_id')
+    if type(mid) is not int or mid<=0:
+        raise Failure('sticker_not_found')
+    note,tags=clean_note_tags(cfg)
+    s=read(root)
+    row=next((r for r in reversed(s.get('history',[])) if r.get('id')==mid and r.get('kind')=='sticker'),None)
+    if not row:
+        raise Failure('sticker_not_found')
+    emoji=clean_sticker_emoji(cfg.get('emoji')) if cfg.get('emoji') else row.get('sticker_emoji','')
+    set_name=row.get('sticker_set','')
+    fid=row.get('sticker_file_id','')
+    local_str=row.get('local','')
+    saved_path=None
+    use_file_id=bool(row.get('sticker_animated') or row.get('sticker_video'))
+    if local_str and Path(local_str).is_file():
+        media_dir=(root/'media').resolve()
+        lp=Path(local_str)
+        if not lp.is_symlink() and lp.stat().st_nlink==1 and media_dir in lp.resolve().parents:
+            raw=lp.read_bytes()
+            ext=extension(raw)
+            if not use_file_id and ext=='.webp' and 0<len(raw)<=STICKER_LIMIT:
+                saved_path=save_media_copy(root,'.webp',raw)
+            elif use_file_id and ext in ('.webp','.jpg','.png') and 0<len(raw)<=LIMIT:
+                saved_path=save_media_copy(root,ext,raw)
+    if not saved_path and not (isinstance(fid,str) and STICKER_FID_RE.fullmatch(fid)):
+        raise Failure('sticker_not_found')
+    if not saved_path:
+        use_file_id=True
+    rec=append_saved(root,'sticker',note=note,tags=tags,file_path=saved_path,
+                     file_id=fid,emoji=emoji,set_name=set_name,use_file_id=use_file_id)
+    return dict(status='ok',id=rec['id'],item=rec)
+
+
+def save_item(root,cfg):
+    has_url,has_purl,has_path=bool(cfg.get('url')),bool(cfg.get('photo_url')),bool(cfg.get('path'))
+    if sum((has_url,has_purl,has_path))!=1:
+        raise Failure('save_item_input')
+    note,tags=clean_note_tags(cfg)
+    if has_url:
+        u=cfg['url'].strip() if isinstance(cfg.get('url'),str) else ''
+        if not safe_url(u,allow_http=True):
+            raise Failure('unsafe_url')
+        rec=append_saved(root,'link',note=note,tags=tags,url=u)
+    elif has_purl:
+        ext,data=fetch_photo(cfg['photo_url'])
+        sp=save_media_copy(root,ext,data)
+        rec=append_saved(root,'photo',note=note,tags=tags,file_path=sp,url=cfg['photo_url'])
     else:
         try:
             data=check_local_source(root,cfg['path'],LIMIT)
         except Failure as ex:
             raise Failure('photo_path_blocked' if ex.code=='source_path_blocked' else 'photo_path') from None
+        ext=extension(data)
+        if ext not in ('.jpg','.png','.webp') or len(data)>LIMIT:
+            raise Failure('photo_format')
+        sp=save_media_copy(root,ext,data)
+        rec=append_saved(root,'photo',note=note,tags=tags,file_path=sp)
+    return dict(status='ok',item=rec)
+
+
+def stage_photo(root,cfg):
+    out=root/'out'
+    out.mkdir(parents=True,exist_ok=True,mode=0o700)
+    has_url,has_path,has_saved=bool(cfg.get('url')),bool(cfg.get('path')),bool(cfg.get('saved_id'))
+    if sum((has_url,has_path,has_saved))!=1:
+        raise Failure('stage_photo_input')
+    if has_url:
+        ext,data=fetch_photo(cfg['url'])
+    elif has_path:
+        try:
+            data=check_local_source(root,cfg['path'],LIMIT)
+        except Failure as ex:
+            raise Failure('photo_path_blocked' if ex.code=='source_path_blocked' else 'photo_path') from None
+        ext=extension(data)
+        if ext not in ('.jpg','.png','.webp') or len(data)>LIMIT:
+            raise Failure('photo_format')
+    else:
+        rec=find_saved(root,cfg['saved_id'])
+        if not rec or not rec.get('file'):
+            raise Failure('saved_not_found')
+        data=read_saved_file(root,rec['file'],LIMIT)
         ext=extension(data)
         if ext not in ('.jpg','.png','.webp') or len(data)>LIMIT:
             raise Failure('photo_format')
@@ -591,8 +1019,12 @@ def stage_photo(root,cfg):
     tmp.write_bytes(data)
     tmp.replace(dest)
     res=dict(status='staged',photo=name,size=len(data))
-    if cfg.get('save') is True:
-        res['saved']=save_media_copy(root,ext,data)
+    if not has_saved and cfg.get('save') is True:
+        note,tags=clean_note_tags(cfg)
+        sp=save_media_copy(root,ext,data)
+        rec=append_saved(root,'photo',note=note,tags=tags,file_path=sp,url=(cfg['url'] if has_url else ''))
+        res['saved']=sp
+        res['saved_id']=rec['id']
     return res
 
 
@@ -653,6 +1085,18 @@ def run(root,cmd,cfg):
         return stage_photo(root,cfg)
     if cmd=='stage-voice':
         return stage_voice(root,cfg)
+    if cmd=='make-sticker':
+        return make_sticker(root,cfg)
+    if cmd=='save-sticker':
+        return save_sticker_from_group(root,cfg)
+    if cmd=='stickers':
+        items=search_saved(root,cfg.get('query',''),kind='sticker',limit=cfg.get('limit',20))
+        return dict(status='ok',count=len(items),items=items)
+    if cmd=='save-item':
+        return save_item(root,cfg)
+    if cmd=='saved':
+        items=search_saved(root,cfg.get('query',''),kind=cfg.get('kind',''),limit=cfg.get('limit',10))
+        return dict(status='ok',count=len(items),items=items)
     if cmd=='voice-test':
         if not (root/'voice.json').is_file():
             raise Failure('voice_config_missing')
@@ -669,11 +1113,14 @@ def run(root,cmd,cfg):
             busy=True
         lp=s.get('poll_time')
         pause_reason=(stop.read_text('utf8').strip() or 'manual') if stop.exists() else None
+        saved_items=load_saved(root)
         return dict(status='status',version=VERSION,build=build_hash(),username=s.get('username'),
                     chat=s.get('chat'),paused=stop.exists(),pause_reason=pause_reason,busy=busy,
                     last_poll=lp,stale_seconds=(max(0,int(time.time()-lp)) if lp else None),
                     pending=bool(s.get('turn')),uncertain=bool(s.get('pending_send')),
                     offset=s.get('offset',0),out=str(root/'out'),saved=str(root/'saved'),
+                    saved_count=len(saved_items),
+                    sticker_count=sum(1 for x in saved_items if x.get('kind')=='sticker'),
                     delay=[s.get('low',1),s.get('high',7)],
                     previews=s.get('previews',False),verify_links=s.get('verify_links',True),
                     owner_id=s.get('owner_id'),owner_only=s.get('owner_only',False),
@@ -806,7 +1253,9 @@ if __name__=='__main__':
     try:
         cmd=sys.argv[1]
         cfg={}
-        if cmd in ('setup','reply','config','resolve','permissions','check','voice-config','voice-test','stt-config','check-link','stage-photo','stage-voice'):
+        if cmd in ('setup','reply','config','resolve','permissions','check','voice-config','voice-test',
+                   'stt-config','check-link','stage-photo','stage-voice','make-sticker','save-sticker',
+                   'stickers','save-item','saved'):
             data=sys.stdin.buffer.read(65537) if not sys.stdin.isatty() else b''
             if len(data)>65536:
                 raise Failure('input_size')

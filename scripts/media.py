@@ -1,18 +1,24 @@
-"""Small inbound cache, safe public link previews/checks, X/Twitter embeds, and public photo fetch."""
+"""Small inbound cache, safe public link previews/checks, X/Twitter embeds, sticker conversion, and public photo fetch."""
 import concurrent.futures
 from html.parser import HTMLParser
+import io
 import ipaddress
 import json
 import math
 from pathlib import Path
 import re
+import shutil
 import socket
+import struct
+import subprocess
+import tempfile
 import time
 from urllib import error, request, parse
 from transport import Failure, NoRedirect
 
 MB = 1024 * 1024
 LIMIT = 8 * MB
+STICKER_LIMIT = 512 * 1024
 DOC_EXTS = {'.pdf', '.txt', '.md', '.json', '.csv', '.log', '.yaml', '.yml', '.xml',
             '.html', '.htm', '.zip', '.docx', '.xlsx', '.pptx', '.gif', '.mp4', '.wav', '.flac'}
 HOSTS = {'www.douyin.com', 'v.douyin.com', 'www.iesdouyin.com', 'm.douyin.com',
@@ -29,7 +35,7 @@ PROXY_RANGES = (
     ipaddress.ip_network('198.18.0.0/15'),  # RFC 2544 / transparent proxy Fake-IP
     ipaddress.ip_network('100.64.0.0/10'),  # RFC 6598 / CGNAT & cloud egress
 )
-USER_AGENT = 'Mozilla/5.0 (compatible; MuseTelegram/2.1.1)'
+USER_AGENT = 'Mozilla/5.0 (compatible; MuseTelegram/2.3.0)'
 
 
 def safe_url(url, allow_http=False):
@@ -423,6 +429,8 @@ def doc_extension(data, file_name=''):
 
 
 def attachment(m):
+    if m.get('sticker'):
+        return 'sticker', m['sticker']
     if m.get('photo'):
         items = [x for x in m['photo'] if x.get('file_size', 0) <= LIMIT]
         return 'photo', max(items or m['photo'], key=lambda x: x['width'] * x['height'])
@@ -436,6 +444,147 @@ def attachment(m):
                     return 'photo', item
                 return 'document', item
             return key, item
+
+
+def image_dimensions(data):
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 12:
+        return 0, 0
+    if len(data) >= 24 and data[:8] == b'\x89PNG\r\n\x1a\n' and data[12:16] == b'IHDR':
+        w, h = struct.unpack('>II', data[16:24])
+        return (w, h) if 0 < w <= 16384 and 0 < h <= 16384 else (0, 0)
+    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        chunk = data[12:16]
+        if chunk == b'VP8X' and len(data) >= 30:
+            w = 1 + int.from_bytes(data[24:27], 'little')
+            h = 1 + int.from_bytes(data[27:30], 'little')
+            return (w, h) if 0 < w <= 16384 and 0 < h <= 16384 else (0, 0)
+        if chunk == b'VP8L' and len(data) >= 25 and data[20] == 0x2f:
+            bits = int.from_bytes(data[21:25], 'little')
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            return (w, h) if 0 < w <= 16384 and 0 < h <= 16384 else (0, 0)
+        if chunk == b'VP8 ' and len(data) >= 30 and data[23:26] == b'\x9d\x01\x2a':
+            w = struct.unpack('<H', data[26:28])[0] & 0x3FFF
+            h = struct.unpack('<H', data[28:30])[0] & 0x3FFF
+            return (w, h) if 0 < w <= 16384 and 0 < h <= 16384 else (0, 0)
+        return 0, 0
+    if data[:2] == b'\xff\xd8':
+        i, n = 2, len(data)
+        while i + 4 <= n:
+            while i < n and data[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = data[i]
+            i += 1
+            if marker in (0xD8, 0xD9, 0xDA, 0x01) or (0xD0 <= marker <= 0xD7):
+                if marker in (0xD9, 0xDA):
+                    break
+                continue
+            if i + 2 > n:
+                break
+            seg = struct.unpack('>H', data[i:i + 2])[0]
+            if seg < 2 or i + seg > n:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF) and seg >= 7:
+                h, w = struct.unpack('>HH', data[i + 3:i + 7])
+                return (w, h) if 0 < w <= 16384 and 0 < h <= 16384 else (0, 0)
+            i += seg
+    return 0, 0
+
+
+def to_sticker_webp(data, crop='fit'):
+    """Convert PNG/JPG/WEBP into a Telegram static sticker (.webp, <=512x512, <=512 KiB)."""
+    if crop not in ('fit', 'square'):
+        raise Failure('invalid_config')
+    ext = extension(data)
+    if ext not in ('.jpg', '.png', '.webp') or not 0 < len(data) <= LIMIT:
+        raise Failure('photo_format')
+    w, h = image_dimensions(data)
+    if ext == '.webp' and crop == 'fit' and len(data) <= STICKER_LIMIT and w > 0 and h > 0 and max(w, h) <= 512:
+        return data, w, h
+    if crop == 'square':
+        tw, th = 512, 512
+    elif w > 0 and h > 0:
+        if w >= h:
+            tw, th = 512, max(1, round(h * 512 / w))
+        else:
+            tw, th = max(1, round(w * 512 / h)), 512
+    else:
+        tw, th = 0, 0
+    too_large = False
+    if shutil.which('ffmpeg'):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / ('in' + ext)
+            dst = Path(td) / 'out.webp'
+            src.write_bytes(data)
+            if crop == 'square':
+                vf = "crop='min(iw,ih)':'min(iw,ih)',scale=512:512:flags=lanczos"
+            elif tw and th:
+                vf = 'scale=%d:%d:flags=lanczos' % (tw, th)
+            else:
+                vf = 'scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos'
+            for q in (85, 72, 58, 45):
+                cmd = ['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(src),
+                       '-vf', vf, '-frames:v', '1', '-c:v', 'libwebp',
+                       '-lossless', '0', '-quality', str(q), '-compression_level', '4', str(dst)]
+                try:
+                    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                except Exception:
+                    break
+                if res.returncode != 0 or not dst.is_file():
+                    break
+                out = dst.read_bytes()
+                if extension(out) == '.webp':
+                    if len(out) <= STICKER_LIMIT:
+                        ow, oh = image_dimensions(out)
+                        return out, ow or tw, oh or th
+                    too_large = True
+    if crop == 'fit' and shutil.which('cwebp'):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / ('in' + ext)
+            dst = Path(td) / 'out.webp'
+            src.write_bytes(data)
+            resize = ['-resize', str(tw), str(th)] if (tw and th) else ['-resize', '512', '0']
+            for q in (85, 72, 58, 45):
+                cmd = ['cwebp', '-quiet', '-q', str(q)] + resize + [str(src), '-o', str(dst)]
+                try:
+                    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                except Exception:
+                    break
+                if res.returncode != 0 or not dst.is_file():
+                    break
+                out = dst.read_bytes()
+                if extension(out) == '.webp':
+                    if len(out) <= STICKER_LIMIT:
+                        ow, oh = image_dimensions(out)
+                        return out, ow or tw, oh or th
+                    too_large = True
+    try:
+        from PIL import Image  # type: ignore
+        with Image.open(io.BytesIO(data)) as im:
+            im = im.convert('RGBA' if im.mode in ('RGBA', 'LA', 'P') else 'RGB')
+            iw, ih = im.size
+            if crop == 'square':
+                side = min(iw, ih)
+                left, top = (iw - side) // 2, (ih - side) // 2
+                im = im.crop((left, top, left + side, top + side))
+                target = (512, 512)
+            else:
+                target = (512, max(1, round(ih * 512 / iw))) if iw >= ih else (max(1, round(iw * 512 / ih)), 512)
+            resample = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS')
+            im = im.resize(target, resample)
+            for q in (85, 72, 58, 45):
+                buf = io.BytesIO()
+                im.save(buf, format='WEBP', quality=q, method=4)
+                out = buf.getvalue()
+                if extension(out) == '.webp':
+                    if len(out) <= STICKER_LIMIT:
+                        return out, target[0], target[1]
+                    too_large = True
+    except Exception:
+        pass
+    raise Failure('sticker_too_large' if too_large else 'sticker_convert_unavailable')
 
 
 def extension(data):
@@ -460,6 +609,10 @@ def download(api, folder, row, file_id, size):
         if row['kind'] == 'document':
             suffix = doc_extension(data, row.get('file_name', ''))
             if not suffix or suffix not in DOC_EXTS | {'.jpg', '.png', '.webp', '.ogg', '.mp3', '.m4a'}:
+                return 'unsupported'
+        elif row['kind'] == 'sticker':
+            suffix = extension(data)
+            if suffix not in ('.webp', '.png', '.jpg', '.webm'):
                 return 'unsupported'
         elif row['kind'] == 'video':
             if data[4:8] == b'ftyp':

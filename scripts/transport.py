@@ -19,7 +19,7 @@ class NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
-def encode(fields, voice):
+def encode(fields, voice, file_field=None):
     if voice is None:
         return parse.urlencode(fields).encode(), 'application/x-www-form-urlencoded'
     boundary = secrets.token_hex(24)
@@ -30,7 +30,7 @@ def encode(fields, voice):
     ext, audio = voice
     mime = {'.ogg':'audio/ogg','.mp3':'audio/mpeg','.m4a':'audio/mp4',
             '.jpg':'image/jpeg','.png':'image/png','.webp':'image/webp'}[ext]
-    name = 'photo' if mime.startswith('image') else 'voice'
+    name = file_field or ('photo' if mime.startswith('image') else 'voice')
     pieces.extend([('--%s\r\nContent-Disposition: form-data; name="%s"; filename="media%s"\r\n'
                     'Content-Type: %s\r\n\r\n' % (boundary, name, ext, mime)).encode(), audio,
                    ('\r\n--%s--\r\n' % boundary).encode()])
@@ -98,10 +98,10 @@ class Telegram:
     def __call__(self, method, fields=None, voice=None):
         fields = fields or {}
         if method not in {'getMe','getWebhookInfo','getUpdates','getChat','getChatMember','getFile',
-                          'sendMessage','sendVoice','sendPhoto','setMySettings'}:
+                          'sendMessage','sendVoice','sendPhoto','sendSticker','setMySettings','setMessageReaction'}:
             raise Failure('unsupported_method')
         try:
-            body, ct = encode(fields, voice)
+            body, ct = encode(fields, voice, 'sticker' if method == 'sendSticker' else None)
             data = https(self.url(method), body, ct, fields.get('timeout', 0) + 12)
             if data.get("ok") is not True:
                 raise Failure(int(data.get('error_code', 500)),

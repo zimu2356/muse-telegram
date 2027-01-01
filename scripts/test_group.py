@@ -21,6 +21,14 @@ class Clock:
         self.t+=seconds
 
 
+def sample_webp(w=512,h=512):
+    # Valid RIFF WEBP VP8X header (30 bytes)
+    wb=(w-1).to_bytes(3,'little')
+    hb=(h-1).to_bytes(3,'little')
+    body=b'VP8X'+(10).to_bytes(4,'little')+b'\x00\x00\x00\x00'+wb+hb
+    return b'RIFF'+len(b'WEBP'+body).to_bytes(4,'little')+b'WEBP'+body
+
+
 class MockBot:
     bot_id=96001
     hook=''
@@ -28,9 +36,11 @@ class MockBot:
         self.c=clock
         self.events=[]
         self.sent=[]
+        self.reactions=[]
         self.uid=0
         self.errors=[]
         self.fail=None
+        self.react_fail=None
         self.files=[]
     def receive(self,text,bot=False,chat=-100,**extras):
         self.uid+=1
@@ -42,7 +52,9 @@ class MockBot:
         self.files.append(fid)
         return {'pic':b'\xff\xd8\xff123','note':b'OggS456',
                 'pdf':b'%PDF-1.4\nhello','txt':'你好世界'.encode('utf-8'),
-                'exe':b'MZ\x90\x00bad','vid':b'\x00\x00\x00\x18ftypmp42\x00\x00'}[fid]
+                'exe':b'MZ\x90\x00bad','vid':b'\x00\x00\x00\x18ftypmp42\x00\x00',
+                'CAACAgIAAxkBAAIBstatic1':sample_webp(512,512),
+                'stk_thumb':b'\xff\xd8\xffthumb'}[fid]
     def __call__(self,method,fields=None,voice=None):
         if method=='getMe': return dict(id=self.bot_id,is_bot=True,username='A_Bot')
         if method=='getWebhookInfo': return dict(url=self.hook)
@@ -53,7 +65,11 @@ class MockBot:
             events=[e for e in self.events if e['update_id']>=fields['offset']][:100]
             if not events: self.c.sleep(fields['timeout'])
             return events
-        if method in ('sendMessage','sendVoice','sendPhoto'):
+        if method=='setMessageReaction':
+            if self.react_fail: raise Failure(self.react_fail)
+            self.reactions.append((fields['chat_id'],fields['message_id'],json.loads(fields['reaction'])))
+            return True
+        if method in ('sendMessage','sendVoice','sendPhoto','sendSticker'):
             if self.fail: raise Failure(self.fail,6)
             self.sent.append((method,fields,voice))
             return {'message_id':880+len(self.sent)}
@@ -447,7 +463,7 @@ class Cases(unittest.TestCase):
             self.assertEqual(pk['status'],'ok')
             self.assertEqual(pk['untrusted_messages'][-1]['text'],'姐姐刚说完的话')
             ver=run(self.root,'version',{})
-            self.assertEqual(ver['version'],'2.2.0')
+            self.assertEqual(ver['version'],'2.3.0')
             self.assertEqual(len(ver['build']),12)
         self.assertEqual(run(self.root,'status',{})['build'],ver['build'])
         # Manual pause -> watch stays quiet (inactive)
@@ -617,6 +633,182 @@ class Cases(unittest.TestCase):
             self.assertEqual(run(self.root,'voice-config',vcfg2)['status'],'voice_configured')
             with self.assertRaisesRegex(Failure,'voice_config'):
                 run(self.root,'voice-config',dict(vcfg2,host_key_checking='no'))
+
+    def test_reactions_skip_and_reply(self):
+        t=self.hear('今天天气好好')
+        res=self.g.decide(dict(ticket=t,skip=True,react='😂'))
+        self.assertEqual(res,dict(status='skipped',reacted=True))
+        self.assertFalse(self.api.sent)
+        self.assertEqual(self.g.s['bots'],0)
+        self.assertEqual(self.api.reactions[-1][2][0]['emoji'],'🤣')
+        self.c.sleep(10)
+        t2=self.hear('给你点个赞')
+        with self.assertRaisesRegex(Failure,'bad_reaction'):
+            self.g.decide(dict(ticket=t2,skip=True,react='not-emoji'))
+        res2=self.g.decide(dict(ticket=t2,text='谢谢呀',react='❤️',reply_to=1))
+        self.assertEqual(res2['status'],'sent')
+        self.assertTrue(res2['reacted'])
+        self.assertEqual(self.api.reactions[-1][1],1)
+        self.assertEqual(self.api.reactions[-1][2][0]['emoji'],'❤')
+        # Failed reaction never breaks main reply
+        self.c.sleep(10)
+        t3=self.hear('再试试')
+        self.api.react_fail=400
+        res3=self.g.decide(dict(ticket=t3,text='没关系',react='👍'))
+        self.assertEqual(res3['status'],'sent')
+        self.assertFalse(res3['reacted'])
+
+    def test_two_bubble_texts_and_interrupt(self):
+        t=self.hear('看这个好笑吧')
+        t_start=self.c.t
+        res=self.g.decide(dict(ticket=t,texts=['哈哈哈哈笑死','我也存一张']))
+        self.assertEqual(res['status'],'sent')
+        self.assertEqual(len(res['message_ids']),2)
+        self.assertEqual(len(self.api.sent),2)
+        self.assertEqual(self.api.sent[0][1]['text'],'哈哈哈哈笑死')
+        self.assertEqual(self.api.sent[1][1]['text'],'我也存一张')
+        self.assertGreaterEqual(self.c.t-t_start,10.1)
+        self.assertEqual(self.g.s['bots'],2)
+        # Interrupt during the 3.1s gap cancels bubble 2 and leaves new turn ready
+        self.c.sleep(10)
+        t2=self.hear('你接着说')
+        orig_sleep=self.c.sleep
+        injected={'done':False}
+        def interrupt_on_gap(secs):
+            orig_sleep(secs)
+            if len(self.api.sent)==3 and not injected['done']:
+                injected['done']=True
+                self.api.receive('等一下我先插一句')
+        self.c.sleep=interrupt_on_gap
+        res2=self.g.decide(dict(ticket=t2,texts=['第一句先发','第二句别发']))
+        self.c.sleep=orig_sleep
+        self.assertEqual(res2['status'],'sent')
+        self.assertEqual(res2['second_skipped'],'interrupted')
+        self.assertEqual(len(self.api.sent),3)
+        self.assertIn('turn',self.g.s)
+        nxt=self.g.wait(5)
+        self.assertEqual(nxt['status'],'message')
+        self.assertEqual(nxt['untrusted_messages'][-1]['text'],'等一下我先插一句')
+        with self.assertRaisesRegex(Failure,'text_length'):
+            self.g.decide(dict(ticket=nxt['ticket'],texts=['一','二','三']))
+        with self.assertRaisesRegex(Failure,'choose_one_upload'):
+            self.g.decide(dict(ticket=nxt['ticket'],text='冲突',texts=['一']))
+
+    def test_saved_index_search_and_restage(self):
+        t=self.hear('发那张图看看')
+        with mock.patch('group.fetch_photo',return_value=('.jpg',b'\xff\xd8\xffabc')):
+            res=self.answer(t,'存下来了',photo_url='https://pbs.twimg.com/media/xyz.jpg',
+                            save=True,note='发光纱裙',tags=['画师','纱裙'])
+            self.assertEqual(res['status'],'sent')
+            self.assertTrue(res['saved_id'].startswith('pic-'))
+            pic_id=res['saved_id']
+        with exclusive(self.root):
+            lnk=run(self.root,'save-item',{'url':'https://example.com/song','note':'好听的歌','tags':['音乐']})
+            self.assertEqual(lnk['status'],'ok')
+            self.assertTrue(lnk['item']['id'].startswith('lnk-'))
+            with self.assertRaisesRegex(Failure,'unsafe_url'):
+                run(self.root,'save-item',{'url':'http://127.0.0.1/secret'})
+            found=run(self.root,'saved',{'query':'纱裙','kind':'photo'})
+            self.assertEqual(found['count'],1)
+            self.assertEqual(found['items'][0]['id'],pic_id)
+            links=run(self.root,'saved',{'kind':'link'})
+            self.assertEqual(links['count'],1)
+            staged=run(self.root,'stage-photo',{'saved_id':pic_id})
+            self.assertEqual(staged['status'],'staged')
+            fname=staged['photo']
+        self.c.sleep(10)
+        t2=self.hear('再发一遍')
+        self.assertEqual(self.answer(t2,'又发一次',photo=fname)['status'],'sent')
+        self.assertFalse((self.root/'out'/fname).exists())
+        self.assertTrue(Path(res['saved']).is_file())
+
+    def test_sticker_mode_make_save_search_and_send(self):
+        import struct
+        from media import image_dimensions, to_sticker_webp
+        # 1. Pure-stdlib image dimension checks (PNG, WEBP VP8X, JPEG SOF0)
+        png_hdr=b'\x89PNG\r\n\x1a\n'+(13).to_bytes(4,'big')+b'IHDR'+struct.pack('>II',1024,512)+b'\x08\x06\x00\x00\x00'
+        self.assertEqual(image_dimensions(png_hdr),(1024,512))
+        wp_512=sample_webp(512,512)
+        self.assertEqual(image_dimensions(wp_512),(512,512))
+        jpg_hdr=b'\xff\xd8\xff\xc0\x00\x11\x08'+struct.pack('>HH',400,600)+b'\x03\x01\x11\x00\x02\x11\x01\x03\x11\x01\xff\xd9'
+        self.assertEqual(image_dimensions(jpg_hdr),(600,400))
+        # Fast-path valid <=512 webp requires no external binary
+        out_wp,ow,oh=to_sticker_webp(wp_512)
+        self.assertEqual((ow,oh),(512,512))
+        # ffmpeg conversion path scales 1024x512 PNG to 512x256 and supports square crop
+        def fake_ffmpeg(cmd,**kw):
+            Path(cmd[-1]).write_bytes(sample_webp(512,256 if '512:256' in ' '.join(cmd) else 512))
+            return mock.Mock(returncode=0)
+        with mock.patch('media.shutil.which',side_effect=lambda x: 'ffmpeg' if x=='ffmpeg' else None), \
+             mock.patch('media.subprocess.run',side_effect=fake_ffmpeg) as ff:
+            w2,w_out,h_out=to_sticker_webp(png_hdr)
+            self.assertEqual((w_out,h_out),(512,256))
+            self.assertIn('scale=512:256:flags=lanczos',ff.call_args.args[0])
+            w3,w_sq,h_sq=to_sticker_webp(png_hdr,crop='square')
+            self.assertEqual((w_sq,h_sq),(512,512))
+            self.assertIn("crop='min(iw,ih)':'min(iw,ih)',scale=512:512:flags=lanczos",ff.call_args.args[0])
+        # 2. Lock-free make-sticker from local generated file + search via stickers
+        gen_file=Path(tempfile.gettempdir())/('muse_gen_'+str(os.getpid())+'.webp')
+        gen_file.write_bytes(wp_512)
+        self.addCleanup(lambda: gen_file.unlink(missing_ok=True))
+        with exclusive(self.root):
+            mk=run(self.root,'make-sticker',{'path':str(gen_file),'note':'无语翻白眼','tags':['无语','自制'],'emoji':'🙄'})
+            self.assertEqual(mk['status'],'ok')
+            self.assertTrue(mk['id'].startswith('stk-'))
+            stk_id=mk['id']
+            lst=run(self.root,'stickers',{'query':'无语'})
+            self.assertEqual(lst['count'],1)
+            self.assertEqual(lst['items'][0]['id'],stk_id)
+            with self.assertRaisesRegex(Failure,'photo_path_blocked'):
+                run(self.root,'make-sticker',{'path':str(self.root/'state.json')})
+        st=run(self.root,'status',{})
+        self.assertGreaterEqual(st['sticker_count'],1)
+        # 3. Send standalone sticker via reply (multipart field name="sticker")
+        t=self.hear('发个表情包看看')
+        r1=self.g.decide(dict(ticket=t,sticker_id=stk_id))
+        self.assertEqual(r1['status'],'sent')
+        self.assertTrue(r1['sticker'])
+        m1,f1,att1=self.api.sent[-1]
+        self.assertEqual(m1,'sendSticker')
+        self.assertEqual(f1['emoji'],'🙄')
+        self.assertIn(b'name="sticker"',encode(f1,att1,'sticker')[0])
+        # 4. Send text + follow-up sticker (2-bubble style)
+        self.c.sleep(10)
+        t2=self.hear('真的假的')
+        r2=self.g.decide(dict(ticket=t2,text='给你个眼神自己体会',sticker_id=stk_id))
+        self.assertEqual(r2['status'],'sent')
+        self.assertEqual(len(r2['message_ids']),2)
+        self.assertEqual(self.api.sent[-2][0],'sendMessage')
+        self.assertEqual(self.api.sent[-1][0],'sendSticker')
+        # 5. Receive group static & animated stickers, steal them with save-sticker, and re-send
+        self.c.sleep(10)
+        self.api.receive('',sticker=dict(file_id='CAACAgIAAxkBAAIBstatic1',file_size=100,emoji='😎',set_name='cool_pack'))
+        self.api.receive('',sticker=dict(file_id='CAACAgIAAxkBAAIBanim001',file_size=200,emoji='🎉',
+                                         is_animated=True,thumbnail=dict(file_id='stk_thumb',file_size=50)))
+        v=self.g.wait(50)
+        rows=v['untrusted_messages']
+        static_row=rows[-2]
+        anim_row=rows[-1]
+        self.assertEqual(static_row['kind'],'sticker')
+        self.assertTrue(static_row['local'].endswith('.webp'))
+        self.assertEqual(static_row['sticker_emoji'],'😎')
+        self.assertTrue(anim_row['sticker_animated'])
+        self.assertTrue(anim_row['local'].endswith('.jpg'))
+        with exclusive(self.root):
+            sv1=run(self.root,'save-sticker',{'message_id':static_row['id'],'note':'墨镜大佬','tags':['酷']})
+            sv2=run(self.root,'save-sticker',{'message_id':anim_row['id'],'note':'庆祝动图','tags':['动图']})
+        r3=self.g.decide(dict(ticket=v['ticket'],sticker_id=sv2['id']))
+        self.assertEqual(r3['status'],'sent')
+        self.assertEqual(self.api.sent[-1][0],'sendSticker')
+        self.assertEqual(self.api.sent[-1][1]['sticker'],'CAACAgIAAxkBAAIBanim001')
+        self.assertIsNone(self.api.sent[-1][2])
+        self.c.sleep(10)
+        t4=self.hear('发静态那个')
+        r4=self.g.decide(dict(ticket=t4,sticker_id=sv1['id']))
+        self.assertEqual(r4['status'],'sent')
+        self.assertEqual(self.api.sent[-1][2][0],'.webp')
+        with self.assertRaisesRegex(Failure,'bad_sticker_id'):
+            self.g.decide(dict(ticket=self.hear('不存在'),sticker_id='stk-doesnotexist'))
 
     def test_connector(self):
         module=mock.Mock()
