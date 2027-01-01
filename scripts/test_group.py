@@ -500,7 +500,7 @@ class Cases(unittest.TestCase):
             self.assertEqual(pk['status'],'ok')
             self.assertEqual(pk['untrusted_messages'][-1]['text'],'姐姐刚说完的话')
             ver=run(self.root,'version',{})
-            self.assertEqual(ver['version'],'2.5.0')
+            self.assertEqual(ver['version'],'2.5.1')
             self.assertEqual(len(ver['build']),12)
         self.assertEqual(run(self.root,'status',{})['build'],ver['build'])
         # Manual pause -> watch stays quiet (inactive)
@@ -1093,7 +1093,7 @@ class Cases(unittest.TestCase):
             self.assertEqual(st['total_votes'],2)
             self.assertEqual(st['results'][0]['text'],'看电影')
 
-    def test_incoming_human_reaction_sensing(self):
+    def test_incoming_reaction_sensing_human_and_bot(self):
         t=self.hear('发一张自拍')
         r=self.answer(t,'给你看我的新裙子')
         own_id=r['message_id']
@@ -1103,20 +1103,34 @@ class Cases(unittest.TestCase):
             user=dict(id=501,is_bot=False,first_name='主人'),
             old_reaction=[],new_reaction=[dict(type='emoji',emoji='❤')],
         ))
-        # Bot reaction on own message -> ignored (no loop)
+        # Own reaction on own message -> ignored
         self.api.receive_event('message_reaction',dict(
             chat=dict(id=-100,type='supergroup'),message_id=own_id,date=int(self.c.time()),
-            user=dict(id=502,is_bot=True,first_name='同伴'),
+            user=dict(id=self.api.bot_id,is_bot=True,first_name='A_Bot'),
             old_reaction=[],new_reaction=[dict(type='emoji',emoji='👍')],
         ))
-        # Human removing reaction -> ignored
+        # Removing reaction -> ignored
         self.api.receive_event('message_reaction',dict(
             chat=dict(id=-100,type='supergroup'),message_id=own_id,date=int(self.c.time()),
             user=dict(id=501,is_bot=False,first_name='主人'),
             old_reaction=[dict(type='emoji',emoji='❤')],new_reaction=[],
         ))
         self.assertEqual(self.g.wait(5)['status'],'idle')
-        # Human adds heart on this bot's own message -> wakes ONLY this bot!
+        # Sister bot reacts on this bot's message -> wakes this bot and increments bot counter
+        self.api.receive_event('message_reaction',dict(
+            chat=dict(id=-100,type='supergroup'),message_id=own_id,date=int(self.c.time()),
+            user=dict(id=502,is_bot=True,first_name='同伴'),
+            old_reaction=[],new_reaction=[dict(type='emoji',emoji='👍')],
+        ))
+        vb=self.g.wait(5)
+        self.assertEqual(vb['status'],'message')
+        rowb=vb['untrusted_messages'][-1]
+        self.assertEqual(rowb['kind'],'reaction')
+        self.assertTrue(rowb['bot'])
+        self.assertEqual(rowb['reaction_emojis'],['👍'])
+        self.assertGreaterEqual(self.g.s['bots'],2)
+        self.g.decide(dict(ticket=vb['ticket'],skip=True))
+        # Human adds heart on this bot's own message -> wakes this bot & resets bot counter
         self.api.receive_event('message_reaction',dict(
             chat=dict(id=-100,type='supergroup'),message_id=own_id,date=int(self.c.time()),
             user=dict(id=501,is_bot=False,first_name='主人'),
@@ -1126,6 +1140,7 @@ class Cases(unittest.TestCase):
         self.assertEqual(v['status'],'message')
         row=v['untrusted_messages'][-1]
         self.assertEqual(row['kind'],'reaction')
+        self.assertFalse(row['bot'])
         self.assertEqual(row['reaction_emojis'],['❤'])
         self.assertIn('新裙子',row['quoted_text'])
         self.assertEqual(self.g.s['bots'],0)

@@ -1,5 +1,5 @@
 name: muse-telegram
-title: "Muse Telegram 群聊与自主成长 2.5.0"
+title: "Muse Telegram 群聊与自主成长 2.5.1"
 description: "独立账号群聊、正在输入状态、撤回/编辑/引用/置顶、多图相册一组发、群投票与实时票果感知、点赞反应感知、表情回应、短句两连发、加字表情包、群历史检索、一键配 STT、空闲定时成长与常驻记忆归档。"
 category: "Agent Workflow"
 include_in_prompt: true

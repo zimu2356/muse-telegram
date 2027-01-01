@@ -21,7 +21,7 @@ from media import (attachment, check_links, clean_filename, enrich, extension,
 
 MAX_BOTS = 5
 TTL = 180
-VERSION = '2.5.0'
+VERSION = '2.5.1'
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 CST = dt.timezone(dt.timedelta(hours=8))
 ALBUM_TOTAL_LIMIT = 32 * 1024 * 1024
@@ -716,7 +716,7 @@ class Group:
                 mid=mr.get('message_id')
                 mdate=mr.get('date',0)
                 if (chat.get('id')!=s.get('chat') or now-mdate>TTL or not who
-                    or who.get('is_bot') or who.get('id')==s.get('bot') or mr.get('actor_chat')):
+                    or who.get('id')==s.get('bot') or mr.get('actor_chat')):
                     continue
                 old_e={x.get('emoji') for x in (mr.get('old_reaction') or []) if isinstance(x,dict) and x.get('type')=='emoji'}
                 added=[x.get('emoji') for x in (mr.get('new_reaction') or [])
@@ -731,7 +731,7 @@ class Group:
                     continue
                 row=dict(id=mid,date=mdate,sender_id=who['id'],
                          name=who.get('first_name',''),username=who.get('username',''),
-                         bot=False,direct=False,kind='reaction',reaction_emojis=added,
+                         bot=bool(who.get('is_bot')),direct=False,kind='reaction',reaction_emojis=added,
                          quoted_text=str(own_row.get('text',''))[:200],
                          text=('[表情反应] 给你的消息点了 ' + ''.join(added))[:200])
             if not row:
