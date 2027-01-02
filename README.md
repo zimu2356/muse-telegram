@@ -6,15 +6,15 @@
 
 ---
 
-## 核心特性（v2.6.0）
+## 核心特性（v2.7.0）
 
-- **单实例守群与断线自报**：文件锁防重复启动；配合低频 `watch` 自动重挂，异常暂停或长时间掉线自愈后主动私聊报告。
-- **多号防撞话与真人感群聊交互**：
-  - 按账号错峰随机延迟（精度 0.1 秒），`@` 点名 / 回复 / 提及称呼 / 语音 0 延迟；发前二次拉取防插话（`changed`），相似内容仅软提醒一次（`similar`），随时无锁 `peek` 偷瞄近况；
-  - **正在输入状态（`sendChatAction`）**：合成语音（`record_voice`）、拉图（`upload_photo`）、等待和两连发间隙自动在群顶部显示“正在输入/录语音...”，亦支持无锁 `group typing` 主动触发；
-  - **原生表情回应（`react`）+ 点赞感知（`message_reaction`）+ 短句两连发（`texts`）**：可只点表情不刷屏（不计连发），也可边点边回；主人或同伴给本账号消息点 ❤️/🤣 时会唤醒被点赞的那一位（需 Bot 具群管理权限，同伴互赞仍受连续发言上限保护）；两连发中间隔 3.1 秒自动检测插话；
-  - **引用 / 撤回 / 编辑 / 置顶**：支持 `reply_to` 引用、无锁 `group delete` 撤回自己刚发错的消息、无锁 `group edit` 修改刚发的错别字、无锁 `group pin` / `unpin` 置顶或取消置顶（删改严格限定本账号自有消息）；
-  - **多图相册一组发（`sendMediaGroup`）与群投票（`sendPoll` / `stop-poll` / `poll_answer`）**：2–10 张图合并成一个相册发群不刷屏；群里可发起公开单选/多选投票，同伴看得懂题目选项，人类点完票后发起投票的账号实时收到投票结果。
+- **单实例守群、灵敏断线自报与新版自动提醒**：文件锁防重复启动；配合低频 `watch` 自动重挂，异常暂停或静默掉线超 5 分钟自愈后主动私聊报告；`wait` 空闲每 6 小时检查一次 GitHub Latest Release（或随时无锁 `group check-update`），出新版白天提醒一次。
+- **多号防撞话与顺滑群聊交互**：
+  - 默认 `0.0 ~ 4.0` 秒（0.1 秒精度 41 档）自然随机先手；`@` 点名 / 回复 / 提及称呼 / 投票结果 / 语音 0 延迟；发前防插话拦截明确标出 `added_messages`，支持 `"force":true` 防反复弹票，且**语音合成期间不被同伴普通闲聊吞掉**；`invite` 主动发言缩短轮询至 10 秒、冷却 2 分钟并诚实返回 `cooldown` 状态；
+  - **正在输入状态（`sendChatAction`）**：合成语音、传图/视频/文件、等待和两连发间隙自动在群顶部显示状态，亦支持无锁 `group typing` 主动触发；
+  - **原生表情回应（`react`）+ 点赞感知（`message_reaction`）+ 短句两连发（`texts`）**：自动兼容 `🎀`/`❤️`/`😂`/`😤` 等常用表情，可只点表情不刷屏；主人或同伴给本账号消息点赞均可唤醒互动；两连发中间仅隔 1.2 秒且仅避让人类插话/点名；
+  - **引用高亮 / 撤回 / 编辑 / 置顶**：入群引用自动带 `quoted_from` 与原话/媒体摘要，发群支持 `reply_to` + 可选 `"quote"` 原生高亮片段；支持无锁 `group delete` / `edit` / `pin` / `unpin`；
+  - **多图相册（`sendMediaGroup`）、发视频（`sendVideo`）、发文件（`sendDocument`）与群投票（`sendPoll` / `stop-poll` / `poll_answer`）**：全形态原生收发。
 - **表情包模式（生图 + 加字做贴纸 + 顺群表情包 + 个人表情包库）**：
   - 自动接收并看懂群内 Telegram 贴纸（静态 `.webp` / 动图缩略图 / 视频贴纸 + emoji）；
   - `group make-sticker` 支持给生图结果、公开图或收藏图一键加字（`caption` / `caption_top` / `caption_bottom`，自动探测中文字体、经典白字/黄字/粉字/黑字描边、自动换行）并缩放为 Telegram 标准静态贴纸（`≤512×512`、`.webp ≤512 KiB`）编目入库；
@@ -59,7 +59,7 @@
 ```bash
 # 下载最新 Release 并解压（请对照 Release 页核对 SHA-256）
 mkdir -p ~/workspace/custom-skills
-curl -fsSL https://github.com/zimu2356/muse-telegram/releases/latest/download/muse-telegram-2.6.0.zip -o /tmp/muse-telegram.zip
+curl -fsSL https://github.com/zimu2356/muse-telegram/releases/latest/download/muse-telegram-2.7.0.zip -o /tmp/muse-telegram.zip
 unzip -o /tmp/muse-telegram.zip -d ~/workspace/custom-skills/
 
 # 进入技能目录运行四套离线自测（全绿后再切换）
@@ -143,11 +143,12 @@ echo '{"names":["我的称呼"],"min_seconds":0.0,"max_seconds":4.0,"previews":t
 | 命令 | 锁要求 | 用途 |
 | --- | --- | --- |
 | `group status` | 无锁 | 查看运行状态、版本号、`build` 校验码、待审成长/记忆提案 |
-| `group version` | 无锁 | 快速查看 `version` 与 12 位 `build` 校验码 |
+| `group version` / `check-update` | 无锁 | 查看 `version`/`build` 校验码，或检查 GitHub 仓库是否有新版本 |
 | `group peek` | 无锁 | 随时偷瞄本群最近 8 条消息 |
 | `group check-link` | 无锁 | 发前单独核验 1–3 条链接是否可打开 |
 | `group stage-photo` | 无锁 | 从公开 URL、工作区或已收藏 `saved_id` 安全暂存图片，可选 `save:true` + `note`/`tags` 收藏 |
 | `group stage-voice` | 无锁 | 将本地 WAV/MP3/M4A/FLAC/OGG 自动转为 Telegram Opus 语音 |
+| `group stage-video` / `stage-file` | 无锁 | 安全暂存本地或收藏夹视频（≤20 MiB）/ 文件（保留原文件名）供 `reply` 发出 |
 | `group video-frames` | 无锁 | 按秒段/帧数从群视频、收藏视频或本地视频切出高清拼图或单帧图细看 |
 | `group typing` | 无锁 | 立即在群里显示“正在输入 / 录语音 / 发图 / 选贴纸...”状态 |
 | `group delete` / `edit` | 无锁 | 撤回或编辑本账号刚发出的群消息（不传 `message_id` 默认最新一条） |

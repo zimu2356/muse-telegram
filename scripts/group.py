@@ -2,6 +2,7 @@
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -12,20 +13,23 @@ import tempfile
 import time
 import unicodedata
 from contextlib import contextmanager
+from urllib import request as urlreq
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from transport import Telegram, Failure
-from media import (attachment, check_links, clean_filename, enrich, extension,
+from media import (attachment, check_links, clean_filename, doc_extension, enrich, extension,
                    extract_urls, extract_video_frames, fetch_photo, image_dimensions,
-                   safe_url, to_sticker_webp, LIMIT, STICKER_LIMIT, VIDEO_LIMIT)
+                   safe_url, to_sticker_webp, DOC_EXTS, LIMIT, STICKER_LIMIT, VIDEO_LIMIT)
 
 MAX_BOTS = 5
 TTL = 180
-VERSION = '2.6.0'
+INVITE_COOLDOWN = 120
+VERSION = '2.7.0'
+GITHUB_LATEST_API = 'https://api.github.com/repos/zimu2356/muse-telegram/releases/latest'
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 CST = dt.timezone(dt.timedelta(hours=8))
 ALBUM_TOTAL_LIMIT = 32 * 1024 * 1024
-CHAT_ACTIONS = frozenset({'typing', 'upload_photo', 'record_voice', 'choose_sticker'})
+CHAT_ACTIONS = frozenset({'typing', 'upload_photo', 'upload_video', 'upload_document', 'record_voice', 'choose_sticker'})
 SAVED_KINDS = frozenset({'photo', 'link', 'sticker', 'video', 'voice', 'audio', 'document', 'note'})
 REACTIONS = frozenset({
     '👍', '👎', '❤', '🔥', '🥰', '👏', '😁', '🤔', '🤯', '😱', '🤬', '😢', '🎉', '🤩',
@@ -38,8 +42,76 @@ REACTIONS = frozenset({
 REACTION_ALIAS = {
     '❤️': '❤', '❤️‍🔥': '❤‍🔥', '🕊️': '🕊', '✍️': '✍', '☃️': '☃',
     '🤷‍♂️': '🤷‍♂', '🤷‍♀️': '🤷‍♀', '⚡️': '⚡', '😂': '🤣', '😤': '😡',
+    '🎀': '🥰', '💕': '❤', '💖': '💘', '💗': '❤', '💓': '❤', '🌸': '🥰',
+    '✨': '🤩', '😆': '😁', '😅': '😁', '🥺': '😢', '🙄': '🤨', '😒': '🤨',
+    '💢': '🤬', '🤭': '🙈', '😏': '😈', '🙏🏻': '🙏', '👍🏻': '👍', '👏🏻': '👏',
 }
 STICKER_FID_RE = re.compile(r'^[A-Za-z0-9_-]{10,200}$')
+
+
+def parse_semver(tag):
+    m = re.match(r'^v?(\d+)\.(\d+)\.(\d+)', str(tag or '').strip())
+    return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
+
+def check_update(root, force=False, now=None):
+    t = time.time() if now is None else now
+    cache = root / 'update_check.json'
+    if not force and cache.is_file() and not cache.is_symlink():
+        try:
+            old = json.loads(cache.read_text('utf8'))
+            if isinstance(old, dict) and t - old.get('checked_at', 0) < 21600 and old.get('latest'):
+                old['current'] = VERSION
+                old['update_available'] = parse_semver(old['latest']) > parse_semver(VERSION)
+                return old
+        except Exception:
+            pass
+    req = urlreq.Request(GITHUB_LATEST_API, headers={
+        'User-Agent': 'MuseTelegram/' + VERSION,
+        'Accept': 'application/vnd.github+json',
+    })
+    try:
+        with urlreq.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read(65536).decode('utf-8', 'replace'))
+    except Exception:
+        raise Failure('update_check_failed') from None
+    tag = str(data.get('tag_name') or '').strip()
+    if not tag or parse_semver(tag) == (0, 0, 0):
+        raise Failure('update_check_failed')
+    latest = tag.lstrip('v')
+    info = dict(
+        status='ok', current=VERSION, latest=latest, tag=tag,
+        update_available=parse_semver(latest) > parse_semver(VERSION),
+        title=str(data.get('name') or tag)[:160],
+        url=str(data.get('html_url') or 'https://github.com/zimu2356/muse-telegram/releases/latest')[:300],
+        checked_at=int(t),
+    )
+    try:
+        tmp = root / 'update_check.tmp'
+        tmp.write_text(json.dumps(info, ensure_ascii=False), 'utf8')
+        tmp.replace(cache)
+    except Exception:
+        pass
+    return info
+
+
+def update_reminder_info(root, now=None):
+    try:
+        t = time.time() if now is None else now
+        hour = dt.datetime.fromtimestamp(t, CST).hour
+        if not (9 <= hour < 22):
+            return None
+        info = check_update(root, force=False, now=t)
+        if not info.get('update_available'):
+            return None
+        stamp = root / '.update_reminded'
+        if stamp.is_file() and stamp.read_text('utf8').strip() == info['tag']:
+            return None
+        stamp.write_text(info['tag'], 'utf8')
+        return dict(current=info['current'], latest=info['latest'], tag=info['tag'],
+                    title=info.get('title', ''), url=info.get('url', ''))
+    except Exception:
+        return None
 
 
 def send_action(api, chat_id, action='typing', thread=None):
@@ -86,6 +158,10 @@ def append_history(root, rows):
             rec['sticker_emoji'] = r['sticker_emoji']
         if r.get('reply_to'):
             rec['reply_to'] = r['reply_to']
+        if r.get('quoted_from'):
+            rec['quoted_from'] = str(r['quoted_from'])[:64]
+        if r.get('quoted_text'):
+            rec['quoted_text'] = str(r['quoted_text'])[:240]
         if r.get('deleted'):
             rec['deleted'] = True
         if r.get('edited'):
@@ -133,6 +209,8 @@ def load_history_records(root, days=30, now=None):
 def search_history(root, cfg, now=None):
     query = cfg.get('query', '')
     sender = cfg.get('sender', '')
+    if (cfg.get('mine') is True or cfg.get('self_only') is True) and not sender:
+        sender = 'self'
     kind = cfg.get('kind', '')
     around_id = cfg.get('around_id')
     if not isinstance(query, str) or not isinstance(sender, str) or not isinstance(kind, str):
@@ -537,7 +615,27 @@ def row_for(msg, state):
         row['text'] = ('[投票] ' + q + (' | 选项：' + ' / '.join(opts) if opts else ''))[:1000]
     if ref:
         row['reply_to'] = ref.get('message_id')
-        row['quoted_text'] = (ref.get('text') or ref.get('caption',''))[:500]
+        qwho = ref.get('from') or {}
+        qfrom = (qwho.get('first_name') or qwho.get('username') or '').strip()[:64]
+        if qfrom:
+            row['quoted_from'] = qfrom
+        qt = (ref.get('text') or ref.get('caption') or '').strip()
+        if not qt:
+            if ref.get('photo'):
+                qt = '[图片]'
+            elif ref.get('sticker'):
+                se = str(ref['sticker'].get('emoji') or '').strip()[:8]
+                qt = ('[表情包 %s]' % se) if se else '[表情包]'
+            elif ref.get('voice') or ref.get('audio'):
+                qt = '[语音]'
+            elif ref.get('video') or ref.get('video_note') or ref.get('animation'):
+                qt = '[视频]'
+            elif ref.get('document'):
+                fn = clean_filename(ref['document'].get('file_name', ''))
+                qt = ('[文件 %s]' % fn) if fn else '[文件]'
+            elif ref.get('poll'):
+                qt = '[投票] ' + str(ref['poll'].get('question') or '')[:120]
+        row['quoted_text'] = qt[:500]
     if msg.get('is_topic_message'):
         row['thread'] = msg.get('message_thread_id')
     if msg.get('media_group_id'):
@@ -760,14 +858,23 @@ class Group:
                 jitter=self.delay(round(10*s['low']),round(10*s['high']))
                 s['turn']=dict(due=now+jitter,ids=[],human=False,direct=False)
             turn=s['turn']
-            turn.pop('warned',None)
-            turn.pop('link_warned',None)
             if not row['bot']:
                 turn['human']=True
             if row['direct'] or (s.get('owner_only') and is_owner):
                 turn.update(due=now,direct=True)
+            is_bg_react=(row.get('kind')=='reaction' and bool(turn['ids']))
             turn['ids']=(turn['ids']+[row['id']])[-16:]
-            turn.update(ticket=secrets.token_hex(10),last=now)
+            if not is_bg_react:
+                turn.pop('warned',None)
+                turn.pop('link_warned',None)
+                tmap=turn.get('ticket_ids') or {}
+                if turn.get('ticket'):
+                    tmap[turn['ticket']]=list(turn['ids'][:-1])
+                    if len(tmap)>6:
+                        for ok in list(tmap)[:-6]:
+                            tmap.pop(ok,None)
+                    turn['ticket_ids']=tmap
+                turn.update(ticket=secrets.token_hex(10),last=now)
             rows.append(row)
         if rows:
             enrich(self.api,self.cache,rows,s['previews'],self.root)
@@ -777,14 +884,21 @@ class Group:
         self.save()
         return len(batch)
 
-    def view(self,status='message',**extra):
+    def view(self,status='message',old_ticket=None,**extra):
         s=self.s
         t=s.get('turn')
         if not t:
             return dict(status='quiet')
-        return dict(status=status,ticket=t['ticket'],direct=t['direct'],new_ids=t['ids'],
-                    remaining=round(max(0,t['due']-self.clock.time()),2),
-                    group=s['chat'],untrusted_messages=s['history'][-max(6,len(t['ids'])):],**extra)
+        out=dict(status=status,ticket=t['ticket'],direct=t['direct'],new_ids=t['ids'],
+                 remaining=round(max(0,t['due']-self.clock.time()),2),
+                 group=s['chat'],untrusted_messages=s['history'][-max(6,len(t['ids'])):],**extra)
+        if status=='changed' and old_ticket:
+            prev=set((t.get('ticket_ids') or {}).get(old_ticket,[]))
+            added=[i for i in t['ids'] if i not in prev]
+            if added:
+                out['added_ids']=added
+                out['added_messages']=[r for r in s['history'] if r['id'] in added]
+        return out
 
     def ensure(self):
         if self.stop.exists():
@@ -814,7 +928,7 @@ class Group:
                 if 'turn' in self.s or self.invite.exists():
                     self.drain()
                 else:
-                    self.pull(35)
+                    self.pull(10)
                 failures=0
             except Failure as e:
                 if e.code not in ('network_or_binding',429,500,502,503,504,'backlog'):
@@ -840,7 +954,7 @@ class Group:
                 self.invite.unlink(missing_ok=True)
                 now=self.clock.time()
                 if (abs(now-stamp)<=120 and self.s.get('bots',0)<MAX_BOTS
-                    and now-self.s.get('last_start',0)>=300):
+                    and now-self.s.get('last_start',0)>=INVITE_COOLDOWN):
                     self.s.update(last_start=now,turn=dict(ticket=secrets.token_hex(10),
                         due=now+self.delay(round(self.s['low']*10),round(self.s['high']*10)),
                         ids=[],last=now,human=False,direct=False))
@@ -855,23 +969,54 @@ class Group:
         mem_rem=memory_proposal_info(self.root,mark_daytime=True,now=self.clock.time())
         if mem_rem:
             out_idle['memory_proposal_reminder']=mem_rem
+        if limit>=60:
+            upd_rem=update_reminder_info(self.root,now=self.clock.time())
+            if upd_rem:
+                out_idle['update_available']=upd_rem
         return out_idle
 
-    def upload(self,name,photo=False):
+    def upload(self,name,photo=False,kind=None):
         if not name:
             return None
-        suffix=r'(jpg|png|webp)' if photo else r'(ogg|mp3|m4a|wav)'
+        mode=kind or ('photo' if photo else 'voice')
+        if mode=='video':
+            if not re.fullmatch(r'[a-zA-Z0-9_-]{1,80}\.(mp4|webm|gif)',name):
+                raise Failure('video_name')
+            path=self.root/'out'/name
+            if (path.is_symlink() or path.parent.is_symlink() or not path.is_file()
+                or not 0<path.stat().st_size<=VIDEO_LIMIT or path.stat().st_nlink!=1):
+                raise Failure('video_file')
+            data=path.read_bytes()
+            ext='.mp4' if data[4:8]==b'ftyp' else extension(data)
+            if ext!=path.suffix or len(data)>VIDEO_LIMIT:
+                raise Failure('video_format')
+            return ext,data,name
+        if mode=='document':
+            if not re.fullmatch(r'[a-zA-Z0-9_-]{1,80}\.[a-z0-9]{1,5}',name):
+                raise Failure('document_name')
+            path=self.root/'out'/name
+            if (path.is_symlink() or path.parent.is_symlink() or not path.is_file()
+                or not 0<path.stat().st_size<=VIDEO_LIMIT or path.stat().st_nlink!=1):
+                raise Failure('document_file')
+            data=path.read_bytes()
+            meta_name=self.root/'out'/(path.stem+'.name')
+            disp=clean_filename(meta_name.read_text('utf8').strip()) if meta_name.is_file() and not meta_name.is_symlink() else name
+            ext=doc_extension(data,disp or name)
+            if not ext or ext not in DOC_EXTS | {'.jpg','.png','.webp','.ogg','.mp3','.m4a','.webm'}:
+                raise Failure('document_format')
+            return ext,data,(disp or name)
+        suffix=r'(jpg|png|webp)' if mode=='photo' else r'(ogg|mp3|m4a|wav)'
         if not re.fullmatch(r'[a-zA-Z0-9_-]{1,80}\.'+suffix,name):
             raise Failure('voice_name')
         path=self.root/'out'/name
-        max_in=16*1024*1024 if (not photo and name.endswith('.wav')) else LIMIT
+        max_in=16*1024*1024 if (mode=='voice' and name.endswith('.wav')) else LIMIT
         if (path.is_symlink() or path.parent.is_symlink() or not path.is_file()
             or path.stat().st_size>max_in or path.stat().st_nlink!=1):
             raise Failure('voice_file')
         data=path.read_bytes()
         if extension(data)!=path.suffix or len(data)>max_in:
             raise Failure('voice_format')
-        if not photo and path.suffix=='.wav':
+        if mode=='voice' and path.suffix=='.wav':
             from speech import to_ogg
             return to_ogg(data,'wav')
         return path.suffix,data
@@ -884,10 +1029,18 @@ class Group:
         if not turn or not s.get('chat'):
             self.save()
             return dict(status='stale')
-        if d.get('ticket')!=turn['ticket']:
-            return self.view('changed')
+        if d.get('ticket')!=turn['ticket'] and d.get('force') is not True:
+            return self.view('changed',old_ticket=d.get('ticket'))
+        force_send=d.get('force') is True
+        seen_ids={r['id'] for r in s['history']}
         react=normalize_reaction(d['react']) if d.get('react') is not None else None
         target=d.get('reply_to')
+        raw_quote=d.get('quote')
+        quote=''
+        if raw_quote is not None:
+            if not isinstance(raw_quote,str) or target is None:
+                raise Failure('invalid_config')
+            quote=raw_quote.strip()[:300]
         reply_row=None
         if target is not None:
             reply_row=next((r for r in s['history'] if r['id']==target and not r.get('self')),None)
@@ -913,10 +1066,14 @@ class Group:
         photo=d.get('photo')
         photo_url=d.get('photo_url')
         voice_name=d.get('voice')
+        video_name=d.get('video')
+        doc_name=d.get('document')
         sticker_id=d.get('sticker_id')
         album_specs=parse_album_specs(d)
         poll_spec=parse_poll_spec(d)
         is_photo=bool(photo or photo_url)
+        is_video=bool(video_name)
+        is_doc=bool(doc_name)
         has_album=album_specs is not None
         has_poll=poll_spec is not None
         tts=d.get('speak') is True
@@ -927,17 +1084,17 @@ class Group:
             bubbles=[x.strip() for x in raw_texts]
             if not all(1<=len(x)<=4096 for x in bubbles):
                 raise Failure('text_length')
-            if text or any((photo,photo_url,voice_name,tts,sticker_id,has_album,has_poll)):
+            if text or any((photo,photo_url,voice_name,video_name,doc_name,tts,sticker_id,has_album,has_poll)):
                 raise Failure('choose_one_upload')
             text=bubbles[0]
         else:
             bubbles=[]
-        if sum(map(bool,(photo,photo_url,voice_name,tts,sticker_id,has_album,has_poll)))>1:
+        if sum(map(bool,(photo,photo_url,voice_name,video_name,doc_name,tts,sticker_id,has_album,has_poll)))>1:
             raise Failure('choose_one_upload')
         if has_poll and text:
             raise Failure('choose_one_upload')
-        max_len=1024 if (voice_name or is_photo or tts or has_album) else 4096
-        min_len=0 if (is_photo or sticker_id or has_album or has_poll) else 1
+        max_len=1024 if (voice_name or is_photo or is_video or is_doc or tts or has_album) else 4096
+        min_len=0 if (is_photo or is_video or is_doc or sticker_id or has_album or has_poll) else 1
         if not has_texts and not min_len<=len(text)<=max_len:
             raise Failure('text_length')
         sticker_payload=None
@@ -956,14 +1113,16 @@ class Group:
         typing_on=s.get('typing',True)
         row_hint=reply_row if reply_row is not None else (s['history'][-1] if s['history'] and turn['ids'] else {})
         thread_hint=row_hint.get('thread')
-        voice=self.upload(voice_name or photo,bool(photo))
+        voice=(self.upload(video_name,kind='video') if is_video
+               else self.upload(doc_name,kind='document') if is_doc
+               else self.upload(voice_name or photo,bool(photo)))
         album_items=None
         if has_album:
             has_alb_url=any(k=='url' for k,_ in album_specs)
             if has_alb_url:
                 self.drain()
-                if not s.get('turn') or s['turn']['ticket']!=d['ticket']:
-                    return self.view('changed')
+                if not force_send and (not s.get('turn') or s['turn']['ticket']!=d['ticket']):
+                    return self.view('changed',old_ticket=d.get('ticket'))
                 if typing_on:
                     send_action(self.api,s['chat'],'upload_photo',thread_hint)
             album_items=[]
@@ -987,27 +1146,40 @@ class Group:
                 album_items.append((kind_i,val_i,ext_i,dat_i))
         if photo_url:
             self.drain()
-            if not s.get('turn') or s['turn']['ticket']!=d['ticket']:
-                return self.view('changed')
+            if not force_send and (not s.get('turn') or s['turn']['ticket']!=d['ticket']):
+                return self.view('changed',old_ticket=d.get('ticket'))
             if typing_on:
                 send_action(self.api,s['chat'],'upload_photo',thread_hint)
             voice=fetch_photo(photo_url)
         if tts:
             self.drain()
-            if not s.get('turn') or s['turn']['ticket']!=d['ticket']:
-                return self.view('changed')
+            if not force_send and (not s.get('turn') or s['turn']['ticket']!=d['ticket']):
+                return self.view('changed',old_ticket=d.get('ticket'))
             if typing_on:
                 send_action(self.api,s['chat'],'record_voice',thread_hint)
             from speech import generate
             voice=generate(self.root,text)
         due = max(s.get('last_send',0)+3.1, s.get('retry_after',0),
-                  0 if voice and not is_photo else turn['due'])
+                  0 if (voice and not is_photo and not is_video and not is_doc) else turn['due'])
         # Check for direct replies during long windows. Never start a new window for a revision.
         typed_once=False
         act_kind=('choose_sticker' if (sticker_payload is not None and not text)
+                  else 'upload_video' if is_video
+                  else 'upload_document' if is_doc
                   else 'upload_photo' if (is_photo or has_album)
                   else 'record_voice' if (voice or tts)
                   else 'typing')
+        is_voice_send=bool(tts or voice_name)
+        def interrupted():
+            if not s.get('turn'):
+                return True
+            if force_send or s['turn']['ticket']==d['ticket']:
+                return False
+            if is_voice_send:
+                # Never discard synthesized voice due to sister-bot chatter; only yield to a new human message
+                new_rows=[r for r in s['history'] if r['id'] not in seen_ids and not r.get('self')]
+                return any(not r.get('bot') and r.get('kind')!='reaction' for r in new_rows)
+            return True
         while due-self.clock.time()>1.1:
             if typing_on and not typed_once and due-self.clock.time()<=5.0:
                 send_action(self.api,s['chat'],act_kind,thread_hint)
@@ -1015,25 +1187,28 @@ class Group:
             before=self.clock.time()
             self.pull(max(0,min(5,int(due-before))))
             self.ensure()
-            if not s.get('turn') or s['turn']['ticket']!=d['ticket']:
-                return self.view('changed')
+            if interrupted():
+                return self.view('changed',old_ticket=d.get('ticket'))
             if self.clock.time()==before:
                 self.clock.sleep(.1)
         self.clock.sleep(max(0,due-self.clock.time()))
         self.drain()
         self.ensure()
-        if not s.get('turn') or s['turn']['ticket']!=d['ticket']:
-            return self.view('changed')
+        if interrupted():
+            return self.view('changed',old_ticket=d.get('ticket'))
         check_texts=bubbles if has_texts else ([text] if text else [])
         hits=[r['id'] for r in s['history'][-6:] if any(similar(bt,r['text']) for bt in check_texts)]
-        if hits and not (d.get('confirm') is True or turn['direct'] or turn.get('warned')):
+        if hits and not (d.get('confirm') is True or force_send or turn['direct'] or turn.get('warned')):
             turn['warned']=True
             self.save()
             return self.view('similar',similar_ids=hits)
         fields={'chat_id':s['chat']}
         row=reply_row if reply_row is not None else (s['history'][-1] if s['history'] and turn['ids'] else {})
         if reply_row is not None:
-            fields['reply_parameters']=json.dumps({'message_id':target})
+            rp={'message_id':target}
+            if quote:
+                rp['quote']=quote
+            fields['reply_parameters']=json.dumps(rp,ensure_ascii=False)
         if row.get('thread'):
             fields['message_thread_id']=row['thread']
         sticker_only=bool(sticker_payload is not None and not text)
@@ -1063,6 +1238,17 @@ class Group:
                 fields['sticker']=sticker_payload['file_id']
             elif sticker_payload.get('emoji'):
                 fields['emoji']=sticker_payload['emoji']
+        elif is_video:
+            method='sendVideo'
+            send_att=voice
+            fields['supports_streaming']='true'
+            if text:
+                fields['caption']=text
+        elif is_doc:
+            method='sendDocument'
+            send_att=voice
+            if text:
+                fields['caption']=text
         elif voice:
             method='sendPhoto' if is_photo else 'sendVoice'
             send_att=voice
@@ -1115,11 +1301,17 @@ class Group:
                 self_row['poll_id']=pid
         else:
             mid0=result['message_id']
-            hist_text=text or ('[sticker]' if sticker_only else '[photo]')
+            hist_text=text or ('[sticker]' if sticker_only else '[video]' if is_video else '[document]' if is_doc else '[photo]')
             self_row=dict(id=mid0,date=int(self.clock.time()),
                           text=hist_text,bot=True,self=True,sender_id=s['bot'],name=s['username'])
             if sticker_only:
                 self_row['kind']='sticker'
+            elif is_video:
+                self_row['kind']='video'
+            elif is_doc:
+                self_row['kind']='document'
+                if isinstance(voice,tuple) and len(voice)==3:
+                    self_row['file_name']=voice[2]
             elif is_photo:
                 self_row['kind']='photo'
             elif voice:
@@ -1128,7 +1320,12 @@ class Group:
         append_history(self.root,[self_row])
         self.save()
         out_res=dict(status='sent',message_id=mid0,
-                     voice=bool(voice and not is_photo),photo=bool(is_photo or has_album))
+                     voice=bool(voice and not is_photo and not is_video and not is_doc),
+                     photo=bool(is_photo or has_album))
+        if is_video:
+            out_res['video']=True
+        if is_doc:
+            out_res['document']=True
         if has_album:
             out_res['album']=True
             out_res['message_ids']=mids
@@ -1164,20 +1361,14 @@ class Group:
             else:
                 if typing_on:
                     send_action(self.api,s['chat'],'choose_sticker' if is_stk2 else 'typing',row.get('thread'))
-                next_due=self.clock.time()+3.1
-                while next_due-self.clock.time()>1.1:
-                    before=self.clock.time()
-                    self.pull(max(0,min(2,int(next_due-before))))
-                    self.ensure()
-                    if 'turn' in s:
-                        break
-                    if self.clock.time()==before:
-                        self.clock.sleep(.1)
-                if 'turn' not in s:
-                    self.clock.sleep(max(0,next_due-self.clock.time()))
-                    self.drain()
-                    self.ensure()
-                if 'turn' in s:
+                next_due=self.clock.time()+1.2
+                self.clock.sleep(max(0,next_due-self.clock.time()))
+                self.drain()
+                self.ensure()
+                # Only yield bubble 2 if a human spoke or someone directly called this bot (not casual sister chatter)
+                t2=s.get('turn')
+                human_int=bool(t2 and (t2.get('human') or t2.get('direct')))
+                if human_int and not force_send:
                     out_res['second_skipped']='interrupted'
                 else:
                     s['pending_send']=int(self.clock.time())
@@ -1238,6 +1429,11 @@ class Group:
             (self.root/'out'/photo).unlink(missing_ok=True)
         if voice_name and (voice_name.startswith('voice-') or d.get('cleanup') is True):
             (self.root/'out'/voice_name).unlink(missing_ok=True)
+        if video_name and (video_name.startswith('vid-') or d.get('cleanup') is True):
+            (self.root/'out'/video_name).unlink(missing_ok=True)
+        if doc_name and (doc_name.startswith('doc-') or d.get('cleanup') is True):
+            (self.root/'out'/doc_name).unlink(missing_ok=True)
+            (self.root/'out'/(Path(doc_name).stem+'.name')).unlink(missing_ok=True)
         return out_res
 
 
@@ -1694,6 +1890,79 @@ def stage_voice(root,cfg):
     return dict(status='staged',voice=name,size=len(ogg))
 
 
+def stage_video(root,cfg):
+    out=root/'out'
+    out.mkdir(parents=True,exist_ok=True,mode=0o700)
+    has_path,has_saved=bool(cfg.get('path')),bool(cfg.get('saved_id'))
+    if has_path==has_saved:
+        raise Failure('stage_video_input')
+    if has_path:
+        try:
+            data=check_local_source(root,cfg['path'],VIDEO_LIMIT)
+        except Failure as ex:
+            raise Failure('video_path_blocked' if ex.code=='source_path_blocked' else 'video_path') from None
+    else:
+        rec=find_saved(root,cfg['saved_id'])
+        if not rec or not rec.get('file'):
+            raise Failure('saved_not_found')
+        data=read_saved_file(root,rec['file'],VIDEO_LIMIT)
+    ext='.mp4' if data[4:8]==b'ftyp' else extension(data)
+    if ext not in ('.mp4','.webm','.gif') or len(data)>VIDEO_LIMIT:
+        raise Failure('video_format')
+    name='vid-'+secrets.token_hex(6)+ext
+    dest=out/name
+    tmp=out/(name+'.part')
+    tmp.write_bytes(data)
+    tmp.replace(dest)
+    res=dict(status='staged',video=name,size=len(data))
+    if has_path and cfg.get('save') is True:
+        note,tags=clean_note_tags(cfg)
+        sp=save_media_copy(root,ext,data)
+        rec=append_saved(root,'video',note=note,tags=tags,file_path=sp)
+        res['saved']=sp
+        res['saved_id']=rec['id']
+    return res
+
+
+def stage_file(root,cfg):
+    out=root/'out'
+    out.mkdir(parents=True,exist_ok=True,mode=0o700)
+    has_path,has_saved=bool(cfg.get('path')),bool(cfg.get('saved_id'))
+    if has_path==has_saved:
+        raise Failure('stage_file_input')
+    if has_path:
+        try:
+            data=check_local_source(root,cfg['path'],VIDEO_LIMIT)
+        except Failure as ex:
+            raise Failure('file_path_blocked' if ex.code=='source_path_blocked' else 'file_path') from None
+        orig_name=clean_filename(cfg.get('file_name') or Path(cfg['path']).name)
+    else:
+        rec=find_saved(root,cfg['saved_id'])
+        if not rec or not rec.get('file'):
+            raise Failure('saved_not_found')
+        data=read_saved_file(root,rec['file'],VIDEO_LIMIT)
+        orig_name=clean_filename(cfg.get('file_name') or Path(rec['file']).name)
+    ext=doc_extension(data,orig_name)
+    if not ext or ext not in DOC_EXTS | {'.jpg','.png','.webp','.ogg','.mp3','.m4a','.webm'}:
+        raise Failure('document_format')
+    stem='doc-'+secrets.token_hex(6)
+    name=stem+ext
+    dest=out/name
+    tmp=out/(name+'.part')
+    tmp.write_bytes(data)
+    tmp.replace(dest)
+    disp=orig_name if (orig_name and orig_name.lower().endswith(ext)) else (orig_name+ext if orig_name else name)
+    (out/(stem+'.name')).write_text(disp,'utf8')
+    res=dict(status='staged',document=name,file_name=disp,size=len(data))
+    if has_path and cfg.get('save') is True:
+        note,tags=clean_note_tags(cfg)
+        sp=save_media_copy(root,ext,data)
+        rec=append_saved(root,'document',note=note or disp,tags=tags,file_path=sp)
+        res['saved']=sp
+        res['saved_id']=rec['id']
+    return res
+
+
 def run(root,cmd,cfg):
     root.mkdir(parents=True,exist_ok=True,mode=0o700)
     if os.name!='nt':
@@ -1703,12 +1972,20 @@ def run(root,cmd,cfg):
         stop.write_text('manual','utf8')
         return dict(status='pause_requested')
     if cmd=='invite':
-        if stop.exists() or not read(root).get('chat'):
+        s=read(root)
+        if stop.exists() or not s.get('chat'):
             raise Failure('inactive')
+        if s.get('bots',0)>=MAX_BOTS:
+            return dict(status='cooldown',reason='bot_limit')
+        rem=INVITE_COOLDOWN-(time.time()-s.get('last_start',0))
+        if rem>0:
+            return dict(status='cooldown',reason='rate_limit',retry_after=int(math.ceil(rem)))
         (root/'invite').touch()
         return dict(status='queued')
     if cmd=='version':
         return dict(status='ok',version=VERSION,build=build_hash())
+    if cmd=='check-update':
+        return check_update(root,force=bool(cfg.get('force')))
     if cmd=='peek':
         s=read(root)
         now=time.time()
@@ -1726,6 +2003,10 @@ def run(root,cmd,cfg):
         return stage_photo(root,cfg)
     if cmd=='stage-voice':
         return stage_voice(root,cfg)
+    if cmd=='stage-video':
+        return stage_video(root,cfg)
+    if cmd=='stage-file':
+        return stage_file(root,cfg)
     if cmd=='video-frames':
         return video_frames(root,cfg)
     if cmd=='make-sticker':
@@ -1914,7 +2195,7 @@ def run(root,cmd,cfg):
             return g.check()
         if cmd=='watch':
             gap=int(now-s['poll_time']) if s.get('poll_time') else 0
-            if gap>=600 and now-s.get('last_alert',0)>=1800:
+            if gap>=300 and now-s.get('last_alert',0)>=1800:
                 g.pull(0)
                 g.s['last_alert']=int(now)
                 g.save()
@@ -1935,8 +2216,9 @@ if __name__=='__main__':
     try:
         cmd=sys.argv[1]
         cfg={}
-        if cmd in ('setup','reply','config','resolve','permissions','check','voice-config','voice-test',
-                   'stt-config','stt-auto','stt-test','check-link','stage-photo','stage-voice','video-frames',
+        if cmd in ('setup','reply','config','resolve','permissions','check','check-update',
+                   'voice-config','voice-test','stt-config','stt-auto','stt-test','check-link',
+                   'stage-photo','stage-voice','stage-video','stage-file','video-frames',
                    'make-sticker','save-sticker','stickers','save-item','saved','search','typing',
                    'delete','edit','pin','unpin','stop-poll'):
             data=sys.stdin.buffer.read(65537) if not sys.stdin.isatty() else b''

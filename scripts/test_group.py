@@ -107,7 +107,7 @@ class MockBot:
             self.sent.append((method,fields,voice))
             return {'question':'今晚玩啥','total_voter_count':2,
                     'options':[{'text':'看电影','voter_count':2},{'text':'打游戏','voter_count':0}]}
-        if method in ('sendMessage','sendVoice','sendPhoto','sendSticker'):
+        if method in ('sendMessage','sendVoice','sendPhoto','sendVideo','sendDocument','sendSticker'):
             if self.fail: raise Failure(self.fail,6)
             self.sent.append((method,fields,voice))
             return {'message_id':880+len(self.sent)}
@@ -502,7 +502,7 @@ class Cases(unittest.TestCase):
             self.assertEqual(pk['status'],'ok')
             self.assertEqual(pk['untrusted_messages'][-1]['text'],'姐姐刚说完的话')
             ver=run(self.root,'version',{})
-            self.assertEqual(ver['version'],'2.6.0')
+            self.assertEqual(ver['version'],'2.7.0')
             self.assertEqual(len(ver['build']),12)
         self.assertEqual(run(self.root,'status',{})['build'],ver['build'])
         # Manual pause -> watch stays quiet (inactive)
@@ -707,7 +707,7 @@ class Cases(unittest.TestCase):
         self.assertEqual(len(self.api.sent),2)
         self.assertEqual(self.api.sent[0][1]['text'],'哈哈哈哈笑死')
         self.assertEqual(self.api.sent[1][1]['text'],'我也存一张')
-        self.assertGreaterEqual(self.c.t-t_start,7.1)
+        self.assertGreaterEqual(self.c.t-t_start,5.19)
         self.assertEqual(self.g.s['bots'],2)
         # Interrupt during the 3.1s gap cancels bubble 2 and leaves new turn ready
         self.c.sleep(10)
@@ -1206,6 +1206,129 @@ class Cases(unittest.TestCase):
             self.assertEqual(vf_sv['status'],'ok')
             with self.assertRaisesRegex(Failure,'video_path_blocked'):
                 run(self.root,'video-frames',{'path':str(self.root/'state.json')})
+
+    def test_v27_bugfixes_invite_ribbon_voice_and_two_bubble(self):
+        # 1. invite honestly reports cooldown instead of silent drop
+        self.g.s['last_start']=int(time.time())-30 if 'time' in dir() else 100000
+        self.g.save()
+        with mock.patch('group.time.time',return_value=self.g.s['last_start']+30):
+            cd=run(self.root,'invite',{})
+            self.assertEqual(cd['status'],'cooldown')
+            self.assertEqual(cd['reason'],'rate_limit')
+            self.assertGreater(cd['retry_after'],0)
+        self.g.s['bots']=MAX_BOTS
+        self.g.save()
+        with mock.patch('group.time.time',return_value=self.g.s['last_start']+500):
+            self.assertEqual(run(self.root,'invite',{})['reason'],'bot_limit')
+        self.g.s['bots']=0
+        self.g.save()
+        # 2. Ribbon & cute emojis map cleanly to valid Telegram reactions
+        t=self.hear('夸夸我')
+        res=self.g.decide(dict(ticket=t,skip=True,react='🎀'))
+        self.assertEqual(res,dict(status='skipped',reacted=True))
+        self.assertEqual(self.api.reactions[-1][2][0]['emoji'],'🥰')
+        # 3. Sister-bot chatter during TTS synthesis does NOT swallow voice
+        self.c.sleep(10)
+        t2=self.hear('发句语音')
+        def gen_with_sister(root,text):
+            self.api.receive('姐姐我先插一句',bot=True)
+            return '.ogg',b'OggS999'
+        with mock.patch('speech.generate',side_effect=gen_with_sister):
+            vr=self.g.decide(dict(ticket=t2,text='来咯',speak=True))
+        self.assertEqual(vr['status'],'sent')
+        self.assertTrue(vr['voice'])
+        # 4. Sister-bot chatter during 1.2s gap does NOT swallow bubble 2 of texts
+        self.c.sleep(10)
+        t3=self.hear('两连发测试')
+        orig_sleep=self.c.sleep
+        injected={'done':False}
+        def sister_gap(secs):
+            orig_sleep(secs)
+            if secs==1.2 and not injected['done']:
+                injected['done']=True
+                self.api.receive('姐妹路过',bot=True)
+        self.c.sleep=sister_gap
+        r2=self.g.decide(dict(ticket=t3,texts=['第一句','第二句也要发']))
+        self.c.sleep=orig_sleep
+        self.assertEqual(r2['status'],'sent')
+        self.assertEqual(len(r2['message_ids']),2)
+        self.assertNotIn('second_skipped',r2)
+        # 5. changed highlights added_messages; force=True sends without another bounce
+        self.c.sleep(10)
+        t4=self.hear('初始消息')
+        self.api.receive('刚新增的插话',bot=True)
+        self.g.drain()
+        ch=self.g.decide(dict(ticket=t4,text='旧稿'))
+        self.assertEqual(ch['status'],'changed')
+        self.assertTrue(any(m['text']=='刚新增的插话' for m in ch['added_messages']))
+        self.assertEqual(self.g.decide(dict(ticket=t4,text='照发',force=True))['status'],'sent')
+
+    def test_v27_send_video_file_quote_mine_and_update_check(self):
+        # 1. stage-video + sendVideo
+        mp4=Path(tempfile.gettempdir())/('muse_v27_'+str(os.getpid())+'.mp4')
+        mp4.write_bytes(b'\x00\x00\x00\x18ftypmp42\x00\x00')
+        self.addCleanup(lambda: mp4.unlink(missing_ok=True))
+        with exclusive(self.root):
+            sv=run(self.root,'stage-video',{'path':str(mp4)})
+            self.assertEqual(sv['status'],'staged')
+            vname=sv['video']
+        t=self.hear('发个视频')
+        rv=self.g.decide(dict(ticket=t,video=vname,text='看视频'))
+        self.assertEqual(rv['status'],'sent')
+        self.assertTrue(rv['video'])
+        self.assertEqual(self.api.sent[-1][0],'sendVideo')
+        self.assertFalse((self.root/'out'/vname).exists())
+        # 2. stage-file + sendDocument preserves clean filename & blocks exe
+        pdf=Path(tempfile.gettempdir())/('muse_v27_'+str(os.getpid())+'.pdf')
+        pdf.write_bytes(b'%PDF-1.4\ntest')
+        self.addCleanup(lambda: pdf.unlink(missing_ok=True))
+        with exclusive(self.root):
+            sf=run(self.root,'stage-file',{'path':str(pdf),'file_name':'计划.pdf'})
+            self.assertEqual(sf['status'],'staged')
+            self.assertEqual(sf['file_name'],'计划.pdf')
+            dname=sf['document']
+        self.c.sleep(10)
+        t2=self.hear('发文件')
+        rd=self.g.decide(dict(ticket=t2,document=dname,text='给你方案'))
+        self.assertEqual(rd['status'],'sent')
+        self.assertTrue(rd['document'])
+        self.assertEqual(self.api.sent[-1][0],'sendDocument')
+        body,_=encode(self.api.sent[-1][1],self.api.sent[-1][2],'document')
+        self.assertIn('filename="计划.pdf"'.encode('utf-8'),body)
+        self.assertFalse((self.root/'out'/dname).exists())
+        # 3. Quoted reply includes quoted_from & media summary; outgoing quote sets reply_parameters.quote
+        self.c.sleep(10)
+        self.api.receive('这张真好看',reply_to_message=dict(
+            message_id=99,photo=[dict(width=10,height=10,file_id='pic')],
+            **{'from':dict(id=501,first_name='主人')}))
+        v3=self.g.wait(50)
+        qrow=v3['untrusted_messages'][-1]
+        self.assertEqual(qrow['quoted_from'],'主人')
+        self.assertEqual(qrow['quoted_text'],'[图片]')
+        rq=self.g.decide(dict(ticket=v3['ticket'],text='我也觉得',reply_to=qrow['id'],quote='真好看'))
+        self.assertEqual(rq['status'],'sent')
+        rp=json.loads(self.api.sent[-1][1]['reply_parameters'])
+        self.assertEqual(rp,{'message_id':qrow['id'],'quote':'真好看'})
+        # 4. group search mine=True returns only self messages
+        with exclusive(self.root):
+            mine=run(self.root,'search',{'mine':True,'days':0})
+            self.assertGreaterEqual(mine['count'],3)
+            self.assertTrue(all(m.get('self') for m in mine['untrusted_messages']))
+        # 5. group check-update + daytime wait(60) reminder fires once per tag
+        gh_body=json.dumps(dict(tag_name='v2.9.0',name='v2.9.0 新版',html_url='https://github.com/zimu2356/muse-telegram/releases/tag/v2.9.0')).encode('utf8')
+        fake_resp=mock.MagicMock()
+        fake_resp.__enter__.return_value=fake_resp
+        fake_resp.read.return_value=gh_body
+        with mock.patch('group.urlreq.urlopen',return_value=fake_resp):
+            chk=run(self.root,'check-update',{'force':True})
+            self.assertTrue(chk['update_available'])
+            self.assertEqual(chk['latest'],'2.9.0')
+        import datetime as dt
+        cst=dt.timezone(dt.timedelta(hours=8))
+        self.c.t=dt.datetime(2027,1,2,14,0,tzinfo=cst).timestamp()
+        idle1=self.g.wait(60)
+        self.assertEqual(idle1['update_available']['tag'],'v2.9.0')
+        self.assertNotIn('update_available',self.g.wait(60))
 
     def test_connector(self):
         module=mock.Mock()

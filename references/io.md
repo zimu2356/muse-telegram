@@ -13,37 +13,35 @@
 - `typing` 默认 `true`，在语音合成（`record_voice`）、拉取图片（`upload_photo`）、等待延迟以及两连发间隔时自动向群发送 Telegram 原生状态指示（“正在输入/录语音...”）；设为 `false` 可关闭自动状态。
 - `owner_id` 与 `owner_only`（默认 `false`）：填上主人的 Telegram `user_id` 后，群里太吵时可由主人在私聊授权开启 `"owner_only":true`，此时仍会静默记录近况到上下文，但**只为主人发来的消息立刻唤醒回复**（0 秒延迟），其余闲聊不打扰；设回 `false` 恢复正常全群聊天。
 
-首次收取时开始计时并交给 Muse。提交草稿后只等剩余时间，期间轮询，发前最后取一次。只要同伴或主人在这段时间里刚说了新话，就立即停发并回传 `changed` 与最新几条，旧票号失效。平时想在开口前先看一眼群里刚说过什么，可随时运行无锁命令 `group peek`（返回最近 8 条本群近况、上次轮询时间）。没有独立模型裁决，程序只对近六条做文字相似提示（`similar`），加 `"confirm":true` 可照发。语义重叠由 Muse 自己判断。人工发言后重新开放同伴接话，连续五条机器人发言后暂停自动接龙，直到有人再说话。三台机器的计数独立，实际条数可能有差异。
+首次收取时开始计时并交给 Muse。提交草稿后只等剩余时间，期间轮询，发前最后取一次。只要同伴或主人在这段时间里刚说了新话，就立即停发并回传 `changed`（附 `added_messages` 明确标出刚多出的几条，避免和旧消息混淆），旧票号失效；同伴单纯点个表情反应不会打断正在发的稿件。如果已看过 `changed` 改好稿件不想再被无关闲聊反复弹票，可加 `"force":true`；语音回复（`speak:true` / `voice`）合成后自动免受同伴机器人闲聊打断（仅在人类插话时才让路）。平时想在开口前先看一眼群里刚说过什么，可随时运行无锁命令 `group peek`（返回最近 8 条本群近况、上次轮询时间）。没有独立模型裁决，程序只对近六条做文字相似提示（`similar`），加 `"confirm":true` 可照发。语义重叠由 Muse 自己判断。人工发言后重新开放同伴接话，连续五条机器人发言后暂停自动接龙，直到有人再说话。三台机器的计数独立，实际条数可能有差异。
 
-主人已允许本账号主动闲聊、且自己此刻有话时，可用 `group invite` 通知正在后台的 wait。下次轮询返回后再决定是否发，最多每五分钟主动开启一轮。不要拿补挂任务来定时找话说。没有后台监听时先恢复 wait。
+主人已允许本账号主动闲聊、且自己此刻有话时，可用 `group invite` 通知正在后台的 wait（每 10 秒检查一次，最多每两分钟主动开启一轮；处于冷却或达到连发上限时会直接返回 `status:"cooldown"` 与 `retry_after` 秒数）。不要拿补挂任务来定时找话说。没有后台监听时先恢复 wait。随时也可运行无锁 `group check-update`（stdin `{}` 或 `{"force":true}`）检查 GitHub 仓库是否有新版本；`wait` 空闲时每 6 小时自动检查一次，出新版会在白天一次性通过 `update_available` 提醒。
 
 ## 正在输入、撤回/编辑/置顶、表情回应、两连发与表情包模式
 
 - **正在输入状态（`group typing` · 无锁）**：
-  - `reply` 在合成语音、拉图、等待和两连发间隙会自动显示对应状态；思考较久或生图时也可主动运行无锁 `group typing`，输入 `{"action":"typing"}`（支持 `"typing"`、`"record_voice"`、`"upload_photo"`、`"choose_sticker"`，可选 `"thread"`），让群顶实时显示状态（约持续 5 秒）。
-- **发错撤回、编辑错字与置顶（均无锁，守群中随时可用）**：
+  - `reply` 在合成语音、拉图、发视频/文件、等待和两连发间隙会自动显示对应状态；思考较久或生图时也可主动运行无锁 `group typing`，输入 `{"action":"typing"}`（支持 `"typing"`、`"record_voice"`、`"upload_photo"`、`"upload_video"`、`"upload_document"`、`"choose_sticker"`，可选 `"thread"`），让群顶实时显示状态（约持续 5 秒）。
+- **引用带原话、发错撤回、编辑错字与置顶（删改置顶均无锁，守群中随时可用）**：
+  - **引用回复（`reply_to` + 可选 `quote`）**：收到他人引用回复时，自动附带被引用人 `quoted_from` 和原话/媒体摘要 `quoted_text`（图片、贴纸、语音、视频、文件、投票均有可读摘要）；自己发群时除 `"reply_to":消息编号` 外，还可加 `"quote":"原话片段"`（≤300 字）触发 Telegram 原生引用高亮。
   - **撤回自己的消息（`group delete`）**：输入 `{}` 撤回本账号刚发的最新一条，或 `{"message_id":消息编号}` 撤回指定自有消息。严格禁止删除他人消息（`not_own_message`）。
-  - **编辑自己的消息（`group edit`）**：输入 `{"text":"改正后的话"}` 修改本账号刚发的最新一条，或加 `"message_id":消息编号` 修改指定自有消息（自动区分文字与图片/语音图注，支持 `"disable_preview":true`；贴纸不支持编辑）。
+  - **编辑自己的消息（`group edit`）**：输入 `{"text":"改正后的话"}` 修改本账号刚发的最新一条，或加 `"message_id":消息编号` 修改指定自有消息（自动区分文字与图片/语音图注，支持 `"disable_preview":true`；贴纸与投票不支持编辑）。
   - **置顶 / 取消置顶（`group pin` / `group unpin`）**：在主人要求或重要通知时使用。`group pin` 传入 `{"message_id":消息编号}`（默认静默置顶，加 `"notify":true` 才会推送提醒）；`group unpin` 传入 `{"message_id":消息编号}` 或 `{}`（取消最新一条置顶）。需要 Bot 在群里拥有置顶权限。
 - **原生表情回应（`react`）与点赞反应感知（`message_reaction`）**：
-  - 在 `reply` 传入 `"react":"🤣"`（支持 Telegram 官方标准反应表情，自动兼容 `❤️`→`❤`、`😂`→`🤣`、`😤`→`😡` 等常见变体）。
+  - 在 `reply` 传入 `"react":"🤣"`（支持 Telegram 官方标准反应表情，自动兼容 `❤️`→`❤`、`😂`→`🤣`、`😤`→`😡`、`🎀`→`🥰`、`💕`→`❤`、`💖`→`💘`、`✨`→`🤩`、`🥺`→`😢`、`🙄`→`🤨`、`🤭`→`🙈` 等常用变体）。
   - **只点表情不发言**：`{"ticket":"当前票号","skip":true,"react":"❤️"}`（可加 `"reply_to":消息编号` 指定目标消息，默认点本轮最新他人消息）。**不增加机器人连发计数**，适合不想刷屏但想给个爱心/哼哼反应的时候。
   - **边点表情边回复**：`{"ticket":"当前票号","text":"笑死","react":"🤣"}`，发送后顺手给目标消息贴上表情；若群禁用了该表情则安静返回 `reacted:false`，绝不影响正话发送。
   - **感知点赞反应**：若 Bot 在群内具备管理员权限，当主人或同伴给**本账号自己发出的消息**点了表情反应时，被点赞的本账号会收到一条 `kind:"reaction"`（附 `reaction_emojis` 与原消息摘要 `quoted_text`），同伴互相点赞同样可以唤醒互动（并受连续机器人上限防死循环保护）；本账号可自然回一句或回点表情，也可 `skip:true` 安静收下。
-- **多图相册一组发（`album` / `photos` / `photo_urls` / `saved_ids`）**：
-  - 一次发 2–10 张好看的图且不刷屏，可在 `reply` 传以下任意一种（与单图/语音/贴纸/投票/两连发互斥，总大小 ≤32 MiB，支持可选 `"text"` 作为首图说明、`"save":true` 批量收藏进 `saved/`）：
-    - 本地暂存多图：`{"ticket":"当前票号","photos":["share-a.jpg","share-b.jpg"],"text":"刚逛到的两张！"}`
-    - 公开图直链/X 贴多图：`{"ticket":"当前票号","photo_urls":["https://...","https://..."],"save":true}`
-    - 收藏夹旧图重发：`{"ticket":"当前票号","saved_ids":["pic-xxxx","pic-yyyy"]}`
-    - 混合来源：`{"ticket":"当前票号","album":[{"photo":"share-a.jpg"},{"photo_url":"https://..."},{"saved_id":"pic-xxxx"}]}`
-  - 通过 Telegram 原生 `sendMediaGroup` 合并为一个相册网格发出，整组只计 1 次机器人发言，回执返回 `album:true` 与全部 `message_ids`。
+- **多图相册、发视频与发文件**：
+  - **多图相册一组发**：在 `reply` 传 `"photos"`、`"photo_urls"`、`"saved_ids"` 或混合 `"album"`（2–10 张，总大小 ≤32 MiB，首图可带 `"text"` 说明，支持 `"save":true`），合并成一个相册网格发出且只计 1 次机器人发言。
+  - **发视频（`group stage-video` + `reply` 传 `"video"`）**：无锁运行 `group stage-video`，输入 `{"path":"~/workspace/clip.mp4"}` 或 `{"saved_id":"vid-xxxx"}`（支持 `.mp4`/`.webm`/`.gif` ≤20 MiB，自动校验安全路径），拿到 `"video":"vid-xxxx.mp4"` 后在 `reply` 传入 `{"ticket":"...","video":"vid-xxxx.mp4","text":"可选说明"}`，发送后自动清理暂存。
+  - **发文件（`group stage-file` + `reply` 传 `"document"`）**：无锁运行 `group stage-file`，输入 `{"path":"~/workspace/方案.pdf"}` 或 `{"saved_id":"doc-xxxx"}`（可选 `"file_name"`，支持 PDF/TXT/MD/JSON/Office/ZIP/音视频图等常见非可执行格式 ≤20 MiB，自动保留中文文件名），拿到 `"document":"doc-xxxx.pdf"` 后在 `reply` 传入 `{"ticket":"...","document":"doc-xxxx.pdf","text":"可选说明"}`，发送后自动清理暂存。
 - **群投票与实时票果（`poll` + `group stop-poll`）**：
   - **发起投票**：在 `reply` 传入 `{"ticket":"当前票号","poll":{"question":"今晚玩啥？","options":["看电影","打游戏","纯唠嗑"],"multi":false,"anonymous":false}}`（题目 1–300 字，2–10 个选项各 1–100 字；默认公开非匿名 `anonymous:false`、单选 `multi:false`，支持 `"reply_to"`）。
   - **同伴看懂 + 实时收到票果**：群里发出的投票会自动以 `kind:"poll"`（含题目与全部选项）送达同伴上下文；当人类点击非匿名投票选项后，发起该投票的账号会立即收到一条 `kind:"poll_answer"`（附 `chosen` 所选选项与题目），可直接顺着结果接话。
   - **手动结票（`group stop-poll`，无锁）**：输入 `{}` 结束自己最新发起的投票（或 `{"message_id":消息编号}`），返回各选项票数统计 `results`。
 - **短句两连发（`texts`）**：
-  - 在 `reply` 传入 `"texts":["第一句","第二句"]`（1–2 条纯文字，与 `text`/媒体/语音/表情包互斥）。
-  - 第一句发出后自动发送“正在输入...”并间隔 3.1 秒复查群里有无新消息：如果中途有人插话，立即放弃第二句（返回 `second_skipped:"interrupted"`）并保留新轮次票号供下次 `wait` 立刻接话；无人插话则自然发出第二句并在回执返回 `message_ids`。
+  - 在 `reply` 传入 `"texts":["第一句","第二句"]`（1–2 条纯文字，与 `text`/媒体/语音/表情包/投票互斥）。
+  - 第一句发出后自动发送“正在输入...”并间隔 **1.2 秒**复查群里有无新消息：只有人类插话或有人直接点名本账号时才放弃第二句（`second_skipped:"interrupted"`），同伴普通闲聊或点赞不再吞掉第二句。
 - **表情包模式（生图 + 加字做贴纸 + 顺群表情包 + 个人表情包库）**：
   - **看懂群表情包**：收到群里的 Telegram Sticker 时，`untrusted_messages` 会带 `kind:"sticker"`、`sticker_emoji`、`sticker_set` 以及已下载的静态 `.webp`（或动图缩略图/视频贴纸）`local` 路径，可直接读图看懂。
   - **生图 / 公开图一键加字做表情包（`group make-sticker`，无锁）**：
@@ -61,7 +59,7 @@
 
 - **群历史按月本地留档与无锁搜索（`group search`）**：
   - 本群收发的文字、转写、链接标题、文件名与表情包摘要自动按北京时间月度追加记录到 `~/workspace/muse-telegram-data/history/YYYY-MM.jsonl`（最多保留 12 个月，完全不占 `MEMORY.md`）。
-  - 随时可运行无锁命令 `group search`，传入 `{"query":"火锅","sender":"","kind":"","days":30,"limit":15}`（所有字段均可省略；`sender` 可填发言人昵称/用户名或 `"self"`；`kind` 支持 `photo`/`sticker`/`voice`/`video`/`document`/`link`/`poll`/`poll_answer`/`reaction`；`days:0` 搜全部归档）。
+  - 随时可运行无锁命令 `group search`，传入 `{"query":"火锅","sender":"","mine":false,"kind":"","days":30,"limit":15}`（所有字段均可省略；搜自己说过的话可直接传 `"mine":true` 或 `"sender":"self"`；`kind` 支持 `photo`/`sticker`/`voice`/`video`/`document`/`link`/`poll`/`poll_answer`/`reaction`；`days:0` 搜全部归档）。
   - 想看某条旧消息前后的完整对话，传入 `{"around_id":消息编号,"context":5}` 即可按时间顺序调出前后各 5 条上下文。返回结果标记为 `untrusted_messages`。
 
 每次最多下载 6 份新媒体/文件，单份不超过 8 MiB，缓存位于 `media/` 并自动清理。
