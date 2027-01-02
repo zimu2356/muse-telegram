@@ -524,7 +524,7 @@ class Cases(unittest.TestCase):
             self.assertEqual(pk['status'],'ok')
             self.assertEqual(pk['untrusted_messages'][-1]['text'],'姐姐刚说完的话')
             ver=run(self.root,'version',{})
-            self.assertEqual(ver['version'],'2.8.0')
+            self.assertEqual(ver['version'],'2.8.1')
             self.assertEqual(len(ver['build']),12)
         self.assertEqual(run(self.root,'status',{})['build'],ver['build'])
         # Manual pause -> watch stays quiet (inactive)
@@ -1400,6 +1400,46 @@ class Cases(unittest.TestCase):
         with exclusive(self.root):
             gsearch=run(self.root,'search',{'kind':'gif','days':0})
             self.assertGreaterEqual(gsearch['count'],3)
+        # Tenor HTML wrapper (.gif URL returning HTML with og:image/og:video), animated WebP, & X top-level video.variants.src
+        from media import fetch_animation, normalize_animation
+        html_tenor = b'<!doctype html><html><head><meta property="og:image" content="https://media.tenor.com/abc/cute.gif"></head></html>'
+        def fake_open(u, **kw):
+            r = mock.MagicMock()
+            r.__enter__.return_value = r
+            if 'tweet-result' in u:
+                r.headers.get_content_type.return_value = 'application/json'
+                r.read.return_value = json.dumps({'video': {'variants': [{'type': 'video/mp4', 'src': 'https://video.twimg.com/a.mp4'}]}}).encode('utf8')
+                return r, u
+            if u == 'https://tenor.com/b1234.gif':
+                r.headers.get_content_type.return_value = 'text/html'
+                r.read.return_value = html_tenor
+                return r, u
+            if u == 'https://media.tenor.com/abc/cute.gif':
+                r.headers.get_content_type.return_value = 'image/gif'
+                r.read.return_value = gif_bytes
+                return r, u
+            if u == 'https://video.twimg.com/a.mp4':
+                r.headers.get_content_type.return_value = 'video/mp4'
+                r.read.return_value = b'\x00\x00\x00\x18ftypmp42\x00\x00'
+                return r, u
+            raise AssertionError(u)
+        with mock.patch('media.open_public', side_effect=fake_open):
+            te, td = fetch_animation('https://tenor.com/b1234.gif')
+            self.assertEqual(te, '.gif')
+            self.assertEqual(td, gif_bytes)
+            xe, xd = fetch_animation('https://x.com/user/status/1234567890')
+            self.assertEqual(xe, '.mp4')
+        # Animated WebP (VP8X anim bit set) auto-converts via ffmpeg to .mp4; static WebP still rejected
+        anim_webp = b'RIFF\x20\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00ANIM'
+        def fake_ff_anim(cmd, **kw):
+            Path(cmd[-1]).write_bytes(b'\x00\x00\x00\x18ftypmp42\x00\x00')
+            return mock.Mock(returncode=0)
+        with mock.patch('media.shutil.which', return_value='/usr/bin/ffmpeg'), \
+             mock.patch('media.subprocess.run', side_effect=fake_ff_anim):
+            ae, ad = normalize_animation(anim_webp)
+            self.assertEqual(ae, '.mp4')
+        with self.assertRaisesRegex(Failure, 'gif_format'):
+            normalize_animation(sample_webp(512, 512))
         # 2. Smart sticker keyword search (emoji mood mapping + fuzzy Chinese + top_tags)
         wp=sample_webp(512,512)
         gen_w=Path(tempfile.gettempdir())/('muse_stk_mood_'+str(os.getpid())+'.webp')

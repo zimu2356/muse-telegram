@@ -36,7 +36,7 @@ PROXY_RANGES = (
     ipaddress.ip_network('198.18.0.0/15'),  # RFC 2544 / transparent proxy Fake-IP
     ipaddress.ip_network('100.64.0.0/10'),  # RFC 6598 / CGNAT & cloud egress
 )
-USER_AGENT = 'Mozilla/5.0 (compatible; MuseTelegram/2.8.0)'
+USER_AGENT = 'Mozilla/5.0 (compatible; MuseTelegram/2.8.1)'
 CAPTION_COLORS = {
     'white': ('#FFFFFF', '#000000'),
     'yellow': ('#FFE600', '#000000'),
@@ -426,8 +426,104 @@ def fetch_photo(url):
     return ext, data
 
 
+class AnimMetadata(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.videos = []
+        self.images = []
+
+    def handle_starttag(self, tag, attrs):
+        d = dict(attrs)
+        if tag == 'meta':
+            name = str(d.get('property') or d.get('name') or '').lower()
+            val = (d.get('content') or '').strip()
+            if not val or len(val) > 1600:
+                return
+            if name in ('og:video:secure_url', 'og:video', 'og:video:url', 'twitter:player:stream'):
+                self.videos.append(val)
+            elif name in ('og:image:secure_url', 'og:image', 'twitter:image', 'twitter:image:src'):
+                self.images.append(val)
+        elif tag in ('video', 'source'):
+            val = (d.get('src') or '').strip()
+            if val and len(val) <= 1600:
+                self.videos.append(val)
+        elif tag == 'link' and str(d.get('rel') or '').lower() == 'image_src':
+            val = (d.get('href') or '').strip()
+            if val and len(val) <= 1600:
+                self.images.append(val)
+
+
+TENOR_GIPHY_RE = re.compile(
+    r'https://(?:media\d*|c|i)\.(?:tenor|giphy)\.com/[^"\'\s<>\\]+\.(?:mp4|gif|webp)(?:\?[^"\'\s<>\\]*)?',
+    re.I,
+)
+
+
+def is_animated_webp(data):
+    if not (isinstance(data, (bytes, bytearray)) and data.startswith(b'RIFF') and data[8:12] == b'WEBP'):
+        return False
+    if data[12:16] == b'VP8X' and len(data) > 20 and (data[20] & 0x02):
+        return True
+    head = data[:4096]
+    return b'ANIM' in head or b'ANMF' in head
+
+
+def normalize_animation(data):
+    """Accept native .gif/.mp4, or auto-convert .webm / animated .webp into Telegram-native .mp4/.gif."""
+    if not data or len(data) > VIDEO_LIMIT:
+        raise Failure('gif_size')
+    if data[4:8] == b'ftyp':
+        return '.mp4', data
+    ext = extension(data)
+    if ext == '.gif':
+        return '.gif', data
+    is_anim_webp = (ext == '.webp' and is_animated_webp(data))
+    if ext == '.webm' or is_anim_webp:
+        if shutil.which('ffmpeg'):
+            with tempfile.TemporaryDirectory() as td:
+                src = Path(td) / ('in' + ext)
+                src.write_bytes(data)
+                mp4 = Path(td) / 'out.mp4'
+                cmd_mp4 = [
+                    'ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(src),
+                    '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+                    '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', str(mp4),
+                ]
+                try:
+                    res = subprocess.run(cmd_mp4, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25)
+                    if res.returncode == 0 and mp4.is_file():
+                        out = mp4.read_bytes()
+                        if out[4:8] == b'ftyp' and 0 < len(out) <= VIDEO_LIMIT:
+                            return '.mp4', out
+                except Exception:
+                    pass
+                gif = Path(td) / 'out.gif'
+                cmd_gif = ['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(src), '-an', str(gif)]
+                try:
+                    res2 = subprocess.run(cmd_gif, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25)
+                    if res2.returncode == 0 and gif.is_file():
+                        out2 = gif.read_bytes()
+                        if extension(out2) == '.gif' and 0 < len(out2) <= VIDEO_LIMIT:
+                            return '.gif', out2
+                except Exception:
+                    pass
+        if is_anim_webp:
+            try:
+                from PIL import Image  # type: ignore
+                with Image.open(io.BytesIO(data)) as im:
+                    if getattr(im, 'is_animated', False) and getattr(im, 'n_frames', 1) > 1:
+                        buf = io.BytesIO()
+                        im.save(buf, format='GIF', save_all=True, loop=0)
+                        out = buf.getvalue()
+                        if extension(out) == '.gif' and 0 < len(out) <= VIDEO_LIMIT:
+                            return '.gif', out
+            except Exception:
+                pass
+    raise Failure('gif_format')
+
+
 def fetch_animation(url):
-    """Fetch a public HTTPS GIF or MP4 animation (including X animated_gif posts), <=20 MiB."""
+    """Fetch a public HTTPS animation (GIF/MP4/WebM/animated WebP, Tenor/Giphy/X pages), <=20 MiB."""
     if not safe_url(url, allow_http=False):
         raise Failure('gif_url_invalid')
     tid = x_status_id(url)
@@ -443,14 +539,24 @@ def fetch_animation(url):
                     for v in ((item.get('video_info') or {}).get('variants') or []):
                         if isinstance(v, dict) and v.get('content_type') == 'video/mp4' and safe_url(v.get('url', ''), allow_http=False):
                             mp4s.append((int(v.get('bitrate') or 0), v['url']))
+            top_vid = obj.get('video') or {}
+            if isinstance(top_vid, dict):
+                for v in (top_vid.get('variants') or []):
+                    if isinstance(v, dict):
+                        ctype = v.get('type') or v.get('content_type') or ''
+                        vurl = v.get('src') or v.get('url') or ''
+                        if ctype == 'video/mp4' and safe_url(vurl, allow_http=False):
+                            mp4s.append((int(v.get('bitrate') or 0), vurl))
             if mp4s:
                 mp4s.sort(key=lambda x: x[0], reverse=True)
                 url = mp4s[0][1]
         except Exception:
             pass
+    anim_accept = 'image/gif,video/mp4,video/webm,image/webp,*/*;q=0.8'
     try:
-        resp, _ = open_public(url, method='GET', timeout=12, allow_http=False, max_redirects=4)
+        resp, final_url = open_public(url, method='GET', timeout=12, allow_http=False, max_redirects=4, accept=anim_accept)
         with resp:
+            ct = resp.headers.get_content_type()
             data = resp.read(VIDEO_LIMIT + 1)
     except Failure:
         raise
@@ -458,10 +564,40 @@ def fetch_animation(url):
         raise Failure('gif_fetch_failed') from None
     if not data or len(data) > VIDEO_LIMIT:
         raise Failure('gif_size')
-    ext = '.mp4' if data[4:8] == b'ftyp' else extension(data)
-    if ext not in ('.gif', '.mp4'):
-        raise Failure('gif_format')
-    return ext, data
+    try:
+        return normalize_animation(data)
+    except Failure as ex:
+        if ex.code != 'gif_format':
+            raise
+    head_l = data[:64].lstrip().lower()
+    if ct == 'text/html' or head_l.startswith((b'<!doctype', b'<html', b'<head')):
+        html_txt = data[:262144].decode('utf-8', 'replace')
+        p = AnimMetadata()
+        try:
+            p.feed(html_txt)
+        except Exception:
+            pass
+        cdn_hits = TENOR_GIPHY_RE.findall(html_txt)
+        raw_cands = p.videos + [u for u in p.images if '.gif' in u.lower()] + cdn_hits + p.images
+        tried = {url, final_url}
+        cands = []
+        for raw_u in raw_cands:
+            u = parse.urljoin(final_url, raw_u)
+            if u not in tried and safe_url(u, allow_http=False):
+                tried.add(u)
+                cands.append(u)
+            if len(cands) >= 4:
+                break
+        for cand in cands:
+            try:
+                resp2, _ = open_public(cand, method='GET', timeout=12, allow_http=False, max_redirects=3, accept=anim_accept)
+                with resp2:
+                    d2 = resp2.read(VIDEO_LIMIT + 1)
+                if d2 and len(d2) <= VIDEO_LIMIT:
+                    return normalize_animation(d2)
+            except Exception:
+                continue
+    raise Failure('gif_format')
 
 
 def clean_filename(name):

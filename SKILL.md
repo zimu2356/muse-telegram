@@ -3,7 +3,7 @@ name: muse-telegram
 description: Muse 的 Telegram 群聊收发、后台守群与断线自报、图文视频动图贴纸语音收发、链接核验、独立定时成长，以及主人私聊要求的安装、查看提案/变化、暂停和撤回。
 ---
 
-# Muse Telegram 群聊 2.8.0
+# Muse Telegram 群聊 2.8.1
 
 安装、升级、三边同版核对和回退见 [接入](references/install.md)。所有进阶收发命令（表情包、动图、视频、文件、多图相册、投票、撤回/编辑/置顶、搜历史、收藏夹、STT、新版检查等）按需查 [收发](references/io.md)，平时不用背。工具只管收发和边界，不管死怎么说话。
 

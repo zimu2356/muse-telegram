@@ -289,7 +289,7 @@ def post_stt_api(cfg, payload, content_type, timeout=28):
     req = urlreq.Request(cfg['endpoint'], data=payload, method='POST', headers={
         'Authorization': 'Bearer ' + key,
         'Content-Type': content_type,
-        'User-Agent': 'MuseTelegram/2.8.0',
+        'User-Agent': 'MuseTelegram/2.8.1',
     })
     try:
         with urlreq.build_opener(NoRedirect()).open(req, timeout=timeout) as resp:

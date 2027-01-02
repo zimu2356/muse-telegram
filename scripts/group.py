@@ -19,13 +19,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from transport import Telegram, Failure
 from media import (attachment, check_links, clean_filename, doc_extension, enrich, extension,
                    extract_urls, extract_video_audio, extract_video_frames, fetch_animation,
-                   fetch_photo, image_dimensions, safe_url, to_sticker_webp,
+                   fetch_photo, image_dimensions, normalize_animation, safe_url, to_sticker_webp,
                    DOC_EXTS, LIMIT, STICKER_LIMIT, VIDEO_LIMIT)
 
 MAX_BOTS = 0
 TTL = 180
 INVITE_COOLDOWN = 120
-VERSION = '2.8.0'
+VERSION = '2.8.1'
 
 
 def bot_limited(s):
@@ -1150,7 +1150,7 @@ class Group:
                 raise Failure('gif_file')
             data=path.read_bytes()
             ext='.mp4' if data[4:8]==b'ftyp' else extension(data)
-            if ext!=path.suffix or len(data)>VIDEO_LIMIT:
+            if ext not in ('.gif','.mp4') or len(data)>VIDEO_LIMIT:
                 raise Failure('gif_format')
             return ext,data,name
         if mode=='video':
@@ -2348,17 +2348,13 @@ def stage_gif(root,cfg):
             data=check_local_source(root,cfg['path'],VIDEO_LIMIT)
         except Failure as ex:
             raise Failure('gif_path_blocked' if ex.code=='source_path_blocked' else 'gif_path') from None
-        ext='.mp4' if data[4:8]==b'ftyp' else extension(data)
-        if ext not in ('.gif','.mp4') or len(data)>VIDEO_LIMIT:
-            raise Failure('gif_format')
+        ext,data=normalize_animation(data)
     else:
         rec=find_saved(root,cfg['saved_id'])
         if not rec or not rec.get('file'):
             raise Failure('saved_not_found')
         data=read_saved_file(root,rec['file'],VIDEO_LIMIT)
-        ext='.mp4' if data[4:8]==b'ftyp' else extension(data)
-        if ext not in ('.gif','.mp4') or len(data)>VIDEO_LIMIT:
-            raise Failure('gif_format')
+        ext,data=normalize_animation(data)
     name='gif-'+secrets.token_hex(6)+ext
     dest=out/name
     tmp=out/(name+'.part')

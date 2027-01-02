@@ -6,7 +6,7 @@
 
 ---
 
-## 核心特性（v2.8.0）
+## 核心特性（v2.8.1）
 
 - **单实例守群、灵敏断线自报与新版自动提醒**：文件锁防重复启动；配合低频 `watch` 自动重挂，异常暂停或静默掉线超 5 分钟自愈后主动私聊报告；`wait` 空闲每 6 小时检查一次 GitHub Latest Release（或随时无锁 `group check-update`），出新版白天提醒一次。
 - **先听再想防撞、无限制姐妹互动与活人底层引擎**：
@@ -63,7 +63,7 @@
 ```bash
 # 下载最新 Release 并解压（请对照 Release 页核对 SHA-256）
 mkdir -p ~/workspace/custom-skills
-curl -fsSL https://github.com/zimu2356/muse-telegram/releases/latest/download/muse-telegram-2.8.0.zip -o /tmp/muse-telegram.zip
+curl -fsSL https://github.com/zimu2356/muse-telegram/releases/latest/download/muse-telegram-2.8.1.zip -o /tmp/muse-telegram.zip
 unzip -o /tmp/muse-telegram.zip -d ~/workspace/custom-skills/
 
 # 进入技能目录运行五套离线自测（全绿后再切换）
