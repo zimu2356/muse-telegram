@@ -16,12 +16,12 @@ from contextlib import contextmanager
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from transport import Telegram, Failure
 from media import (attachment, check_links, clean_filename, enrich, extension,
-                   extract_urls, fetch_photo, image_dimensions, safe_url,
-                   to_sticker_webp, LIMIT, STICKER_LIMIT)
+                   extract_urls, extract_video_frames, fetch_photo, image_dimensions,
+                   safe_url, to_sticker_webp, LIMIT, STICKER_LIMIT, VIDEO_LIMIT)
 
 MAX_BOTS = 5
 TTL = 180
-VERSION = '2.5.1'
+VERSION = '2.6.0'
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 CST = dt.timezone(dt.timedelta(hours=8))
 ALBUM_TOTAL_LIMIT = 32 * 1024 * 1024
@@ -571,6 +571,12 @@ def row_for(msg, state):
             row['_file']=[item['file_id'],item.get('file_size',0)]
             if item.get('duration') is not None and row['kind'] in ('voice','audio','video'):
                 row['duration']=int(item['duration'])
+            if row['kind']=='video':
+                if msg.get('animation') or item.get('mime_type')=='image/gif':
+                    row['mute']=True
+                thumb=item.get('thumbnail') or item.get('thumb') or {}
+                if thumb.get('file_id'):
+                    row['_thumb']=[thumb['file_id'],thumb.get('file_size',0)]
             if row['kind']=='document':
                 fname=clean_filename(item.get('file_name',''))
                 if fname:
@@ -1519,9 +1525,10 @@ def save_item(root,cfg):
         if local_str and Path(local_str).is_file():
             media_dir=(root/'media').resolve()
             lp=Path(local_str)
+            cap=VIDEO_LIMIT if row.get('kind')=='video' else LIMIT
             if not lp.is_symlink() and lp.stat().st_nlink==1 and media_dir in lp.resolve().parents:
                 raw=lp.read_bytes()
-                if 0<len(raw)<=LIMIT:
+                if 0<len(raw)<=cap:
                     ext=lp.suffix.lower() or extension(raw) or '.bin'
                     sp=save_media_copy(root,ext,raw)
                     kind=row.get('kind') if row.get('kind') in SAVED_KINDS else 'document'
@@ -1602,6 +1609,66 @@ def stage_photo(root,cfg):
     return res
 
 
+def video_frames(root,cfg):
+    has_mid=cfg.get('message_id') is not None
+    has_path=bool(cfg.get('path'))
+    has_saved=bool(cfg.get('saved_id'))
+    if sum((has_mid,has_path,has_saved))!=1:
+        raise Failure('video_frames_input')
+    dur=0
+    tmp_path=None
+    if has_mid:
+        mid=cfg['message_id']
+        if type(mid) is not int or mid<=0:
+            raise Failure('video_not_found')
+        row=next((r for r in reversed(read(root).get('history',[])) if r.get('id')==mid),None)
+        local_str=(row or {}).get('local','')
+        if not row or not local_str or not Path(local_str).is_file():
+            raise Failure('video_not_found')
+        lp=Path(local_str)
+        media_dir=(root/'media').resolve()
+        if lp.is_symlink() or lp.stat().st_nlink!=1 or media_dir not in lp.resolve().parents:
+            raise Failure('video_not_found')
+        if lp.suffix.lower() not in ('.mp4','.webm','.gif'):
+            raise Failure('video_format')
+        src=lp.resolve()
+        dur=row.get('duration',0)
+    elif has_saved:
+        rec=find_saved(root,cfg['saved_id'])
+        if not rec or not rec.get('file'):
+            raise Failure('saved_not_found')
+        lp=Path(rec['file'])
+        saved_dir=(root/'saved').resolve()
+        if lp.is_symlink() or not lp.is_file() or lp.stat().st_nlink!=1 or saved_dir not in lp.resolve().parents:
+            raise Failure('saved_file_missing')
+        if lp.suffix.lower() not in ('.mp4','.webm','.gif'):
+            raise Failure('video_format')
+        src=lp.resolve()
+    else:
+        try:
+            raw=check_local_source(root,cfg['path'],VIDEO_LIMIT)
+        except Failure as ex:
+            raise Failure('video_path_blocked' if ex.code=='source_path_blocked' else 'video_path') from None
+        ext='.mp4' if raw[4:8]==b'ftyp' else extension(raw)
+        if ext not in ('.mp4','.webm','.gif'):
+            raise Failure('video_format')
+        media_dir=root/'media'
+        media_dir.mkdir(parents=True,exist_ok=True,mode=0o700)
+        tmp_path=media_dir/('in-vsrc-'+secrets.token_hex(4)+ext)
+        tmp_path.write_bytes(raw)
+        src=tmp_path
+    prefix='in-vf-'+secrets.token_hex(4)
+    try:
+        return extract_video_frames(
+            src, root/'media', prefix, duration=dur,
+            start=cfg.get('start',0), end=cfg.get('end',0),
+            count=cfg.get('count',4), mode=cfg.get('mode','sheet'),
+        )
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def stage_voice(root,cfg):
     out=root/'out'
     out.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -1659,6 +1726,8 @@ def run(root,cmd,cfg):
         return stage_photo(root,cfg)
     if cmd=='stage-voice':
         return stage_voice(root,cfg)
+    if cmd=='video-frames':
+        return video_frames(root,cfg)
     if cmd=='make-sticker':
         return make_sticker(root,cfg)
     if cmd=='save-sticker':
@@ -1867,7 +1936,7 @@ if __name__=='__main__':
         cmd=sys.argv[1]
         cfg={}
         if cmd in ('setup','reply','config','resolve','permissions','check','voice-config','voice-test',
-                   'stt-config','stt-auto','stt-test','check-link','stage-photo','stage-voice',
+                   'stt-config','stt-auto','stt-test','check-link','stage-photo','stage-voice','video-frames',
                    'make-sticker','save-sticker','stickers','save-item','saved','search','typing',
                    'delete','edit','pin','unpin','stop-poll'):
             data=sys.stdin.buffer.read(65537) if not sys.stdin.isatty() else b''

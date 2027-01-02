@@ -18,6 +18,7 @@ from transport import Failure, NoRedirect
 
 MB = 1024 * 1024
 LIMIT = 8 * MB
+VIDEO_LIMIT = 20 * MB
 STICKER_LIMIT = 512 * 1024
 DOC_EXTS = {'.pdf', '.txt', '.md', '.json', '.csv', '.log', '.yaml', '.yml', '.xml',
             '.html', '.htm', '.zip', '.docx', '.xlsx', '.pptx', '.gif', '.mp4', '.wav', '.flac'}
@@ -35,7 +36,7 @@ PROXY_RANGES = (
     ipaddress.ip_network('198.18.0.0/15'),  # RFC 2544 / transparent proxy Fake-IP
     ipaddress.ip_network('100.64.0.0/10'),  # RFC 6598 / CGNAT & cloud egress
 )
-USER_AGENT = 'Mozilla/5.0 (compatible; MuseTelegram/2.5.1)'
+USER_AGENT = 'Mozilla/5.0 (compatible; MuseTelegram/2.6.0)'
 CAPTION_COLORS = {
     'white': ('#FFFFFF', '#000000'),
     'yellow': ('#FFE600', '#000000'),
@@ -462,10 +463,10 @@ def attachment(m):
     if m.get('photo'):
         items = [x for x in m['photo'] if x.get('file_size', 0) <= LIMIT]
         return 'photo', max(items or m['photo'], key=lambda x: x['width'] * x['height'])
-    for key in ('voice', 'audio', 'video', 'video_note', 'document'):
+    for key in ('voice', 'audio', 'video', 'video_note', 'animation', 'document'):
         item = m.get(key, {})
         if item:
-            if key == 'video_note':
+            if key in ('video_note', 'animation'):
                 return 'video', item
             if key == 'document':
                 if item.get('mime_type') in ('image/jpeg', 'image/png', 'image/webp'):
@@ -729,11 +730,162 @@ def extension(data):
     return ''
 
 
+def probe_video_duration(video_path):
+    if not shutil.which('ffprobe'):
+        return 0.0
+    try:
+        out = subprocess.run(
+            ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+             '-of', 'default=noprint_wrappers=1:nokey=1', str(video_path)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6,
+        ).stdout.decode('utf-8', 'ignore').strip()
+        val = float(out)
+        return val if val > 0 and not math.isnan(val) and not math.isinf(val) else 0.0
+    except Exception:
+        return 0.0
+
+
+def extract_video_sheet(video_path, dest_path, duration=0, start=0.0, end=0.0, count=0):
+    """Build a readable JPG storyboard grid (4-6 keyframes) from a video using ffmpeg."""
+    if not shutil.which('ffmpeg'):
+        return None
+    video_path, dest_path = Path(video_path), Path(dest_path)
+    dur = float(duration or 0) or probe_video_duration(video_path)
+    seg_start = max(0.0, float(start or 0))
+    if end and end > seg_start:
+        span = min(float(end) - seg_start, 180.0)
+    elif dur > seg_start:
+        span = min(dur - seg_start, 180.0)
+    else:
+        span = 0.0
+    n = int(count) if count else (6 if span >= 5.0 else 4)
+    n = max(1, min(n, 8))
+    cols, rows = {1: (1, 1), 2: (2, 1), 3: (3, 1), 4: (2, 2),
+                  5: (3, 2), 6: (3, 2), 7: (4, 2), 8: (4, 2)}[n]
+    rate = max(0.02, n / max(span, 0.4)) if span > 0 else 1.0
+    tmp = dest_path.with_name(dest_path.stem + '.tmp.jpg')
+    vf = (
+        'fps=%.4f,scale=480:480:force_original_aspect_ratio=decrease,'
+        'pad=ceil(iw/2)*2:ceil(ih/2)*2,'
+        'tile=%dx%d:padding=4:margin=4:color=black,format=yuvj420p'
+        % (rate, cols, rows)
+    )
+    base = ['ffmpeg', '-nostdin', '-v', 'error', '-y']
+    if seg_start > 0:
+        base += ['-ss', '%.2f' % seg_start]
+    base += ['-t', '%.2f' % (span if span > 0 else 180.0), '-i', str(video_path)]
+    try:
+        res = subprocess.run(base + ['-vf', vf, '-frames:v', '1', '-q:v', '4', str(tmp)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=18)
+        if res.returncode != 0 or not tmp.is_file() or not tmp.read_bytes().startswith(b'\xff\xd8\xff'):
+            tmp.unlink(missing_ok=True)
+            # Single-frame fallback for edge-case/1-frame clips
+            fb = base + ['-vf', 'scale=720:720:force_original_aspect_ratio=decrease,format=yuvj420p',
+                         '-frames:v', '1', '-q:v', '4', str(tmp)]
+            res2 = subprocess.run(fb, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
+            if res2.returncode != 0 or not tmp.is_file():
+                tmp.unlink(missing_ok=True)
+                return None
+        data = tmp.read_bytes()
+        if not data.startswith(b'\xff\xd8\xff') or not 0 < len(data) <= 4 * MB:
+            tmp.unlink(missing_ok=True)
+            return None
+        tmp.replace(dest_path)
+        return str(dest_path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        return None
+
+
+def extract_video_frames(video_path, folder, prefix, duration=0, start=0.0, end=0.0, count=4, mode='sheet'):
+    if not shutil.which('ffmpeg'):
+        raise Failure('missing_ffmpeg')
+    if mode not in ('sheet', 'frames'):
+        raise Failure('invalid_config')
+    try:
+        seg_start = float(start or 0)
+        seg_end = float(end or 0)
+        n = int(count)
+    except Exception:
+        raise Failure('invalid_config') from None
+    if seg_start < 0 or (seg_end and seg_end <= seg_start) or not 1 <= n <= 8:
+        raise Failure('invalid_config')
+    video_path, folder = Path(video_path), Path(folder)
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    dur = float(duration or 0) or probe_video_duration(video_path)
+    if mode == 'sheet':
+        dest = folder / (prefix + '-sheet.jpg')
+        sheet = extract_video_sheet(video_path, dest, duration=dur, start=seg_start, end=seg_end, count=n)
+        if not sheet:
+            raise Failure('video_extract_failed')
+        return dict(status='ok', duration=round(dur, 2), sheet=sheet, count=n)
+    span = min(seg_end - seg_start, 180.0) if seg_end > seg_start else (min(dur - seg_start, 180.0) if dur > seg_start else 0.0)
+    rate = max(0.02, n / max(span, 0.4)) if span > 0 else 1.0
+    pattern = str(folder / (prefix + '-%02d.jpg'))
+    cmd = ['ffmpeg', '-nostdin', '-v', 'error', '-y']
+    if seg_start > 0:
+        cmd += ['-ss', '%.2f' % seg_start]
+    cmd += ['-t', '%.2f' % (span if span > 0 else 180.0), '-i', str(video_path),
+            '-vf', 'fps=%.4f,scale=720:720:force_original_aspect_ratio=decrease,format=yuvj420p' % rate,
+            '-frames:v', str(n), '-q:v', '3', pattern]
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+    except Exception:
+        raise Failure('video_extract_failed') from None
+    if res.returncode != 0:
+        raise Failure('video_extract_failed')
+    frames = []
+    for f in sorted(folder.glob(prefix + '-*.jpg')):
+        if f.is_file() and f.read_bytes()[:3] == b'\xff\xd8\xff':
+            frames.append(str(f))
+    if not frames:
+        raise Failure('video_extract_failed')
+    return dict(status='ok', duration=round(dur, 2), frames=frames, count=len(frames))
+
+
+def extract_video_audio(video_path, dest_ogg):
+    """Best-effort extract mono Opus audio (<=90s) from a video for STT; returns None if silent/no audio."""
+    if not shutil.which('ffmpeg'):
+        return None
+    dest_ogg = Path(dest_ogg)
+    cmd = ['ffmpeg', '-nostdin', '-v', 'error', '-y', '-t', '90', '-i', str(video_path),
+           '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'libopus', '-b:a', '32k', str(dest_ogg)]
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=18)
+        if res.returncode != 0 or not dest_ogg.is_file():
+            return None
+        data = dest_ogg.read_bytes()
+        if data.startswith(b'OggS') and 0 < len(data) <= LIMIT:
+            return dest_ogg
+    except Exception:
+        pass
+    dest_ogg.unlink(missing_ok=True)
+    return None
+
+
+def download_thumb(api, folder, mid, fid, size):
+    if size > 2 * MB:
+        return None
+    try:
+        data = api.download(fid, 2 * MB)
+        ext = extension(data)
+        if ext not in ('.jpg', '.png', '.webp'):
+            return None
+        dest = folder / ('in-' + str(int(mid)) + '-thumb' + ext)
+        tmp = dest.with_suffix('.part')
+        tmp.write_bytes(data)
+        tmp.replace(dest)
+        return str(dest)
+    except Exception:
+        return None
+
+
 def download(api, folder, row, file_id, size):
-    if size > LIMIT:
+    cap = VIDEO_LIMIT if row['kind'] == 'video' else LIMIT
+    if size > cap:
         return 'too_large'
     try:
-        data = api.download(file_id, LIMIT)
+        data = api.download(file_id, cap)
         if row['kind'] == 'document':
             suffix = doc_extension(data, row.get('file_name', ''))
             if not suffix or suffix not in DOC_EXTS | {'.jpg', '.png', '.webp', '.ogg', '.mp3', '.m4a'}:
@@ -768,17 +920,20 @@ def prune(folder):
     files = sorted((f for f in folder.glob('in-*') if f.is_file()),
                    key=lambda f: f.stat().st_mtime, reverse=True)
     for i, f in enumerate(files):
-        if i >= 32 or f.stat().st_mtime < time.time() - 1800:
+        if i >= 48 or f.stat().st_mtime < time.time() - 1800:
             f.unlink(missing_ok=True)
 
 
 def enrich(api, folder, rows, previews, root=None):
     prune(folder)
     jobs = []
+    thumbs = {}
     stt_ready = bool(root and (root / 'stt.json').is_file())
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         count, links = 0, 0
         for row in reversed(rows):
+            if '_thumb' in row:
+                thumbs[row['id']] = row.pop('_thumb')
             if '_file' in row:
                 fid, size = row.pop('_file')
                 count += 1
@@ -796,20 +951,55 @@ def enrich(api, folder, rows, previews, root=None):
                 row[key] = future.result()
             except Exception:
                 row[key] = 'unavailable'
+        # Auto-extract readable storyboard sheets for videos / GIFs / video stickers, or thumbnail fallback if >20 MiB
+        vjobs = []
+        for row in rows:
+            local = row.get('local', '')
+            is_vid_file = bool(local and Path(local).is_file() and (
+                row.get('kind') == 'video'
+                or (row.get('kind') == 'sticker' and local.endswith('.webm'))
+                or (row.get('kind') == 'document' and local.endswith(('.mp4', '.webm', '.gif')))
+            ))
+            if is_vid_file:
+                dest = folder / ('in-' + str(int(row['id'])) + '-sheet.jpg')
+                vjobs.append((row, 'local_sheet', pool.submit(
+                    extract_video_sheet, Path(local), dest, row.get('duration', 0))))
+            elif row.get('kind') == 'video' and row['id'] in thumbs:
+                tfid, tsize = thumbs[row['id']]
+                vjobs.append((row, 'local_cover', pool.submit(download_thumb, api, folder, row['id'], tfid, tsize)))
+        for row, key, future in vjobs:
+            try:
+                val = future.result()
+                if val:
+                    row[key] = val
+            except Exception:
+                pass
         if stt_ready:
             from speech import transcribe
+            def transcribe_video(vp):
+                with tempfile.TemporaryDirectory() as td:
+                    ogg = extract_video_audio(vp, Path(td) / 'audio.ogg')
+                    if not ogg:
+                        return ''
+                    return transcribe(root, ogg)
             stt_jobs = []
             for row in rows:
                 local = row.get('local', '')
-                if row.get('kind') in ('voice', 'audio') and local and Path(local).is_file():
-                    stt_jobs.append((row, pool.submit(transcribe, root, Path(local))))
-            for row, future in stt_jobs:
+                if not (local and Path(local).is_file()):
+                    continue
+                if row.get('kind') in ('voice', 'audio'):
+                    stt_jobs.append((row, False, pool.submit(transcribe, root, Path(local))))
+                elif row.get('kind') == 'video' and not row.get('mute'):
+                    stt_jobs.append((row, True, pool.submit(transcribe_video, Path(local))))
+            for row, silent_ok, future in stt_jobs:
                 try:
                     text = future.result()
                     if text:
                         row['transcript'] = text
                 except Failure as ex:
-                    row['transcript_status'] = str(ex.code)
+                    if not silent_ok:
+                        row['transcript_status'] = str(ex.code)
                 except Exception:
-                    row['transcript_status'] = 'stt_unavailable'
+                    if not silent_ok:
+                        row['transcript_status'] = 'stt_unavailable'
     prune(folder)

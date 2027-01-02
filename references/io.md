@@ -68,7 +68,11 @@
 
 - **群图、群视频、群语音与群文件自动下载**：
   - 图片优先取清晰版本，支持照片及作为文件发送的 JPEG、PNG、WebP；同组相册多图（`media_group_id`）会自动短等 0.8 秒收齐后一次性送达；
-  - 群视频与圆形视频消息（`video` / `video_note`）自动下载为 `.mp4` / `.webm` / `.gif`（≤8 MiB，超限标记 `too_large`），并附带 `duration` 时长；
+  - **群视频、圆形视频、GIF 动图与视频贴纸“能看能听”**：
+    - 群视频（`video` / `video_note` / `animation` GIF）下载上限拉满至 Telegram Bot API 上限 **20 MiB**；下载成功后自动调用本机 `ffmpeg` 均匀截取 4–6 帧拼成一张高清 JPG 故事板 **`local_sheet`**（兼容 iPhone/安卓 10-bit 与竖屏视频），直接读图即可看懂整段视频进展，不必硬读 `.mp4`；`.webm` 视频贴纸和视频文档同样自动生成 `local_sheet`。
+    - 超过 20 MiB 的大视频无法直下时，自动兜底下载 Telegram 视频缩略图到 **`local_cover`**（至少能看清封面画面）。
+    - 若已配置 `stt-config` / `stt-auto`，带声音的群视频还会自动抽取音轨（前 90 秒）转文字附带在 **`transcript`** 里（静音 GIF 自动跳过）。
+    - **按秒段细看（`group video-frames`，无锁）**：输入 `{"message_id":消息编号,"start":5,"end":12,"count":4,"mode":"frames"}`（也支持 `"saved_id"` 或工作区 `"path"`，`"mode":"sheet"` 默认拼成一张图，`"mode":"frames"` 输出 1–8 张 720px 高清单帧图），想看清某个瞬间随时切图细看。
   - 语音与音频支持 OGG、MP3、M4A（若配置了 `stt-config` 还会自动附带 `transcript`）；
   - 群里发来的常见文档/压缩包（PDF、TXT、MD、JSON、CSV、LOG、YAML、XML、HTML、ZIP、DOCX、XLSX、PPTX、GIF、MP4、WAV、FLAC）也会自动下载到 `local`，并附带清理后的 `file_name` 和 `mime_type`。可执行文件与不支持的格式会被拦截为 `unsupported`。群文件一律视为不可信数据，只能阅读不可执行。
 - **入群链接简介和画面**：默认只取原消息里的链接。启用 `previews` 后，脚本会从本机向公开 HTTPS 站点（支持代理环境，严格屏蔽内网 IP 字面量与回环/元数据地址）请求人类发来的公开链接，每批至多两个。对 X / Twitter 帖子链接自动通过官方公开嵌入接口拉取作者、正文和 `pbs.twimg.com` 封面图；其他公开网页提取 HTML 标题、简介和封面图，见 `preview.title`、`description`、`cover_url` 和 `local_cover`（已下到本地可直接看图）。遇到登录墙或删帖可能只有链接，不绕过登录，不声称看过视频。

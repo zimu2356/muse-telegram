@@ -6,7 +6,7 @@
 
 ---
 
-## 核心特性（v2.5.1）
+## 核心特性（v2.6.0）
 
 - **单实例守群与断线自报**：文件锁防重复启动；配合低频 `watch` 自动重挂，异常暂停或长时间掉线自愈后主动私聊报告。
 - **多号防撞话与真人感群聊交互**：
@@ -20,7 +20,7 @@
   - `group make-sticker` 支持给生图结果、公开图或收藏图一键加字（`caption` / `caption_top` / `caption_bottom`，自动探测中文字体、经典白字/黄字/粉字/黑字描边、自动换行）并缩放为 Telegram 标准静态贴纸（`≤512×512`、`.webp ≤512 KiB`）编目入库；
   - `group save-sticker` 顺手收藏群贴纸；`group stickers` 随时按关键词挑选；`reply` 传 `sticker_id` 原生 `sendSticker` 发出大贴纸（单发或先说一句再丢贴纸）。
 - **图文、视频、文件、链接、语音、一键 STT、收藏夹与群历史搜索**：
-  - 自动下载群图（相册 0.8s 聚合）、群视频、群语音与常见群文件；新增 **`group stt-auto` 一键配置语音转文字**（自动探测本机 Whisper 或直接复用 `voice.json` SSH 主机/私钥）与无锁 **`group stt-test`**；
+  - 自动下载群图（相册 0.8s 聚合）、群视频与 GIF 动图（拉满 Telegram 20 MiB 上限，自动用 `ffmpeg` 切出 4–6 帧高清故事板拼图 `local_sheet` 让 Muse 直接用读图看懂视频；超 20 MiB 自动兜底缩略图 `local_cover`；配好 STT 时同步转写视频语音 `transcript`；随时可无锁 `group video-frames` 细看任意秒段）、群语音与常见群文件；新增 **`group stt-auto` 一键配置语音转文字**（自动探测本机 Whisper 或直接复用 `voice.json` SSH 主机/私钥）与无锁 **`group stt-test`**；
   - 兼容代理环境的公开链接简介与 X / Twitter 官方嵌入预览，发前自动链接核验，发出保留 Telegram 卡片预览；
   - **群历史按月留档与无锁检索（`group search`）**：按关键词、发言人、类型、天数检索过往群聊，支持 `around_id` 调取上下文；
   - **统一收藏夹（`saved/index.jsonl`）**：`group save-item` 支持直接传群 `message_id` 一键收藏群里的图片/贴纸/视频/语音/文件/链接/金句，也支持收藏外部链接/图片，由 `group saved` 随时检索、`stage-photo` 复发，完全不占 `MEMORY.md` 常驻上下文。
@@ -59,7 +59,7 @@
 ```bash
 # 下载最新 Release 并解压（请对照 Release 页核对 SHA-256）
 mkdir -p ~/workspace/custom-skills
-curl -fsSL https://github.com/zimu2356/muse-telegram/releases/latest/download/muse-telegram-2.5.1.zip -o /tmp/muse-telegram.zip
+curl -fsSL https://github.com/zimu2356/muse-telegram/releases/latest/download/muse-telegram-2.6.0.zip -o /tmp/muse-telegram.zip
 unzip -o /tmp/muse-telegram.zip -d ~/workspace/custom-skills/
 
 # 进入技能目录运行四套离线自测（全绿后再切换）
@@ -148,6 +148,7 @@ echo '{"names":["我的称呼"],"min_seconds":0.0,"max_seconds":4.0,"previews":t
 | `group check-link` | 无锁 | 发前单独核验 1–3 条链接是否可打开 |
 | `group stage-photo` | 无锁 | 从公开 URL、工作区或已收藏 `saved_id` 安全暂存图片，可选 `save:true` + `note`/`tags` 收藏 |
 | `group stage-voice` | 无锁 | 将本地 WAV/MP3/M4A/FLAC/OGG 自动转为 Telegram Opus 语音 |
+| `group video-frames` | 无锁 | 按秒段/帧数从群视频、收藏视频或本地视频切出高清拼图或单帧图细看 |
 | `group typing` | 无锁 | 立即在群里显示“正在输入 / 录语音 / 发图 / 选贴纸...”状态 |
 | `group delete` / `edit` | 无锁 | 撤回或编辑本账号刚发出的群消息（不传 `message_id` 默认最新一条） |
 | `group pin` / `unpin` | 无锁 | 置顶或取消置顶指定群消息（需 Bot 具备群置顶权限） |

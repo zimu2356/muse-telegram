@@ -61,6 +61,7 @@ class MockBot:
         return {'pic':b'\xff\xd8\xff123','note':b'OggS456',
                 'pdf':b'%PDF-1.4\nhello','txt':'你好世界'.encode('utf-8'),
                 'exe':b'MZ\x90\x00bad','vid':b'\x00\x00\x00\x18ftypmp42\x00\x00',
+                'vthumb':b'\xff\xd8\xffvthumb','vstk':b'\x1a\x45\xdf\xa3webmdata',
                 'CAACAgIAAxkBAAIBstatic1':sample_webp(512,512),
                 'stk_thumb':b'\xff\xd8\xffthumb'}[fid]
     def __call__(self,method,fields=None,voice=None):
@@ -501,7 +502,7 @@ class Cases(unittest.TestCase):
             self.assertEqual(pk['status'],'ok')
             self.assertEqual(pk['untrusted_messages'][-1]['text'],'姐姐刚说完的话')
             ver=run(self.root,'version',{})
-            self.assertEqual(ver['version'],'2.5.1')
+            self.assertEqual(ver['version'],'2.6.0')
             self.assertEqual(len(ver['build']),12)
         self.assertEqual(run(self.root,'status',{})['build'],ver['build'])
         # Manual pause -> watch stays quiet (inactive)
@@ -570,7 +571,8 @@ class Cases(unittest.TestCase):
         idle2=self.g.wait(5)
         self.assertEqual(idle2['memory_proposal_reminder']['id'],'m456')
         self.assertNotIn('memory_proposal_reminder',self.g.wait(5))
-        self.assertEqual(run(self.root,'status',{})['memory_proposal']['id'],'m456')
+        with mock.patch('group.time.time',return_value=self.c.t):
+            self.assertEqual(run(self.root,'status',{})['memory_proposal']['id'],'m456')
         # 4. Rollback backup + restore swaps skill dir cleanly without touching data
         from rollback import snapshot, restore
         with tempfile.TemporaryDirectory() as td:
@@ -1145,6 +1147,65 @@ class Cases(unittest.TestCase):
         self.assertEqual(row['reaction_emojis'],['❤'])
         self.assertIn('新裙子',row['quoted_text'])
         self.assertEqual(self.g.s['bots'],0)
+
+    def test_video_storyboard_stt_thumb_and_frames_command(self):
+        # Configure dummy stt.json so enrich() attempts video audio STT
+        (self.root/'stt.json').write_text(json.dumps(dict(
+            mode='local',endpoint='http://127.0.0.1:8768/stt',format='multipart',language='zh')),'utf8')
+        ff_calls=[]
+        def fake_ff(cmd,**kw):
+            ff_calls.append(cmd)
+            out_arg=cmd[-1]
+            if out_arg.endswith('.ogg'):
+                Path(out_arg).write_bytes(b'OggS12345')
+            elif '%02d.jpg' in out_arg:
+                for idx in (1,2,3):
+                    Path(out_arg.replace('%02d','%02d' % idx)).write_bytes(b'\xff\xd8\xffframe')
+            else:
+                Path(out_arg).write_bytes(b'\xff\xd8\xffsheet')
+            return mock.Mock(returncode=0)
+        with mock.patch('media.shutil.which',side_effect=lambda x: '/usr/bin/ffmpeg' if x=='ffmpeg' else None), \
+             mock.patch('media.subprocess.run',side_effect=fake_ff), \
+             mock.patch('speech.transcribe',return_value='视频里在说今天去海边'):
+            # 1. Normal 12s video (12 MiB allowed under 20 MiB cap) -> local_sheet + transcript
+            self.api.receive('看这段',video=dict(file_id='vid',file_size=12*1024*1024,duration=12))
+            # 2. GIF animation -> mute=True, local_sheet generated, no STT call
+            self.api.receive('',animation=dict(file_id='vid',file_size=5000,duration=3,mime_type='video/mp4'))
+            # 3. Oversized >20 MiB video -> local='too_large' + local_cover thumbnail fallback!
+            self.api.receive('大视频',video=dict(file_id='vid',file_size=25*1024*1024,duration=60,
+                                                thumbnail=dict(file_id='vthumb',file_size=1024)))
+            # 4. Video sticker (.webm) -> auto local_sheet
+            self.api.receive('',sticker=dict(file_id='vstk',file_size=4000,is_video=True,emoji='🎬'))
+            rows=self.g.wait(50)['untrusted_messages']
+        r_vid,r_gif,r_big,r_stk=rows[-4:]
+        self.assertTrue(Path(r_vid['local']).is_file())
+        self.assertTrue(Path(r_vid['local_sheet']).is_file())
+        self.assertEqual(r_vid['transcript'],'视频里在说今天去海边')
+        self.assertTrue(r_gif['mute'])
+        self.assertTrue(Path(r_gif['local_sheet']).is_file())
+        self.assertNotIn('transcript',r_gif)
+        self.assertEqual(r_big['local'],'too_large')
+        self.assertTrue(Path(r_big['local_cover']).is_file())
+        self.assertNotIn('_thumb',str(rows))
+        self.assertTrue(Path(r_stk['local_sheet']).is_file())
+        # Verify ffmpeg used tile + yuvj420p (safe for 10-bit phone videos)
+        vf_args=[c[c.index('-vf')+1] for c in ff_calls if '-vf' in c]
+        self.assertTrue(any('tile=3x2' in v and 'format=yuvj420p' in v for v in vf_args))
+        # 5. Lock-free video-frames by message_id (sheet & frames), saved_id, and local path
+        with exclusive(self.root), \
+             mock.patch('media.shutil.which',side_effect=lambda x: '/usr/bin/ffmpeg' if x=='ffmpeg' else None), \
+             mock.patch('media.subprocess.run',side_effect=fake_ff):
+            vf_s=run(self.root,'video-frames',{'message_id':r_vid['id'],'start':2,'end':10,'count':4,'mode':'sheet'})
+            self.assertEqual(vf_s['status'],'ok')
+            self.assertTrue(Path(vf_s['sheet']).is_file())
+            vf_f=run(self.root,'video-frames',{'message_id':r_vid['id'],'start':2,'end':8,'count':3,'mode':'frames'})
+            self.assertEqual(vf_f['status'],'ok')
+            self.assertEqual(len(vf_f['frames']),3)
+            sv=run(self.root,'save-item',{'message_id':r_vid['id'],'note':'海边视频'})
+            vf_sv=run(self.root,'video-frames',{'saved_id':sv['item']['id'],'count':2})
+            self.assertEqual(vf_sv['status'],'ok')
+            with self.assertRaisesRegex(Failure,'video_path_blocked'):
+                run(self.root,'video-frames',{'path':str(self.root/'state.json')})
 
     def test_connector(self):
         module=mock.Mock()
