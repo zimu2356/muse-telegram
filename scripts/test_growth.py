@@ -320,6 +320,54 @@ class Trial(unittest.TestCase):
             self.assertIn('我喜欢声音'+str(i),content)
             self.assertNotIn('我喜欢声音'+str((i+1)%3),content)
 
+    def test_v28_free_idle_not_busy_inner_digest_weekly_mirror_and_config(self):
+        import json, datetime as dt
+        cst = dt.timezone(dt.timedelta(hours=8))
+        # 1. Unused free=True idle ticket in state.json must NOT block growth with defer_busy
+        g.write_json(self.base/'state.json', dict(bot=110, chat=-20, turn=dict(ticket='abc', free=True)))
+        # Populate private inner diary, focus, recent saved items, and own group history for weekly_mirror
+        ddir = self.base / 'inner' / 'diary'
+        ddir.mkdir(parents=True, exist_ok=True)
+        (ddir / '2027-01-01.md').write_text('- [22:00] 刷到透光薄纱图心情好好\n', 'utf8')
+        g.write_json(self.base / 'inner.json', dict(
+            focus=[dict(text='攒一套透光风格表情包', at=int(self.clock), expires_at=int(self.clock + 10 * g.DAY))],
+            wander=dict(interests=['透光薄纱', '夜景胶片']),
+        ))
+        sdir = self.base / 'saved'
+        sdir.mkdir(parents=True, exist_ok=True)
+        now_iso = dt.datetime.fromtimestamp(self.clock - 3600, cst).isoformat(timespec='seconds')
+        (sdir / 'index.jsonl').write_text(
+            json.dumps(dict(id='stk-1', time=now_iso, kind='sticker', note='透光贴纸', tags=['透光', '甜妹']), ensure_ascii=False) + '\n',
+            'utf8',
+        )
+        hdir = self.base / 'history'
+        hdir.mkdir(parents=True, exist_ok=True)
+        ym = dt.datetime.fromtimestamp(self.clock, cst).strftime('%Y-%m')
+        lines = []
+        for idx, txt in enumerate(['老公我查了都好了', '老公我觉得挺不错', '老公这个我喜欢', '老公收到已完成', '老公我来汇报结果', '嘻嘻逗你玩']):
+            lines.append(json.dumps(dict(id=idx+1, date=int(self.clock - 7200 + idx*60), self=True, bot=True, text=txt), ensure_ascii=False))
+        (hdir / (ym + '.jsonl')).write_text('\n'.join(lines) + '\n', 'utf8')
+
+        beg = self.runjob('begin')
+        self.assertEqual(beg['status'], 'ready')
+        self.assertIn('inner_digest', beg)
+        self.assertEqual(beg['inner_digest']['focus'], ['攒一套透光风格表情包'])
+        self.assertIn('透光', beg['inner_digest']['recent_saved']['top_tags'])
+        self.assertIn('weekly_mirror', beg)
+        self.assertEqual(beg['weekly_mirror']['sent_count'], 6)
+        self.assertIn('老公', beg['weekly_mirror']['frequent_openers'])
+
+        # 2. growth config dynamically adjusts cooldown_days & min_days
+        cfg = self.runjob('config', cooldown_days=2, min_days=2)
+        self.assertEqual(cfg['cooldown_days'], 2)
+        self.assertEqual(cfg['min_days'], 2)
+        self.runjob('record', ticket=beg['ticket'], observations=[self.row(scene='逛图', event='cfg1')])
+        self.clock += g.DAY
+        t2 = self.runjob('begin')['ticket']
+        res2 = self.runjob('record', ticket=t2, observations=[self.row(scene='整理', event='cfg2')])
+        self.assertEqual(res2['status'], 'consider')
+        self.assertEqual(self.runjob('finish', ticket=t2, key='sound', line='我偏爱透光柔和的画面。', reason='连续两天喜欢')['status'], 'verified')
+
 
 if __name__=='__main__':
     unittest.main()

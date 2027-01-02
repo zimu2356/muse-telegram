@@ -171,6 +171,48 @@ class MemoryTidyTests(unittest.TestCase):
         self.runm('undo', owner_confirmed=True)
         self.assertEqual(self.mem.read_bytes(), self.mem_raw)
 
+    def test_v28_free_idle_hints_search_5day_cooldown_and_preserve_appended(self):
+        # 1. Unused free=True idle ticket in state.json does NOT trigger defer_busy
+        m.write_json(self.base / 'state.json', {'bot': 110, 'chat': -20, 'turn': {'ticket': 't', 'free': True}})
+        # Add a duplicate line + debug line to verify begin hints pre-scan
+        dup = '- 2026-12-10 重复记录测试行内容一模一样'
+        self.mem.write_text(self.mem.read_text('utf8') + dup + '\n' + dup + '\n', 'utf8')
+        beg = self.runm('begin')
+        self.assertEqual(beg['status'], 'ready')
+        self.assertIn(dup, beg['hints']['duplicate_lines'])
+        self.assertGreaterEqual(beg['hints']['stale_debug_count'], 2)
+        self.assertGreaterEqual(beg['hints']['old_dated_count'], 1)
+
+        # 2. Propose, then platform appends a brand-new line at bottom -> preserve_appended=True keeps it!
+        new_text = '\n'.join(self.core_lines + self.body_lines + [dup]) + '\n'
+        prop = self.runm('propose', ticket=beg['ticket'], summary='清理重复与排障流水',
+                         new_content=new_text, archived_items=[dict(topic='旧插件调试', lines=self.stale_lines)])
+        pid = prop['proposal']['id']
+        self.mem.write_text(self.mem.read_text('utf8') + '- 2027-01-03 早上新记的一句重要约会\n', 'utf8')
+        st = self.runm('status')
+        self.assertTrue(st['proposal']['file_changed'])
+        self.assertTrue(st['proposal']['can_preserve_appended'])
+        # Default strict apply still refuses
+        with self.assertRaisesRegex(m.Failure, 'file_changed'):
+            self.runm('apply', proposal_id=pid, reviewed=True)
+        # Explicit preserve_appended=True safely keeps morning line AND archives stale lines
+        res = self.runm('apply', proposal_id=pid, reviewed=True, preserve_appended=True)
+        self.assertEqual(res['status'], 'verified')
+        self.assertEqual(res['preserved_appended_lines'], 1)
+        final_mem = self.mem.read_text('utf8')
+        self.assertIn('早上新记的一句重要约会', final_mem)
+        self.assertNotIn('2026-12-28 排查旧版脚本', final_mem)
+
+        # 3. Lock-free memory search finds archived items immediately
+        srch = self.runm('search', query='连接器参数')
+        self.assertEqual(srch['status'], 'ok')
+        self.assertEqual(srch['count'], 1)
+        self.assertIn('archive-2027-01.md', srch['matches'][0]['file'])
+
+        # 4. 5-day cooldown: applying on Sunday afternoon still allows next Sunday 04:30 (6.5 days later)!
+        self.clock += int(6.5 * m.DAY)
+        self.assertEqual(self.runm('begin')['status'], 'ready')
+
 
 if __name__ == '__main__':
     unittest.main()

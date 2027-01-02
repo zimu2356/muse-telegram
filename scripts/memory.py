@@ -71,8 +71,105 @@ def idle(base, bot, now):
     state = read_json(base / 'state.json')
     require(state.get('bot') == bot, 'wrong_account')
     last = max([state.get('last_send', 0)] + [r.get('date', 0) for r in state.get('history', [])])
-    require(not state.get('turn') and not state.get('pending_send') and
+    turn = state.get('turn')
+    active_turn = bool(turn and not turn.get('free'))
+    require(not active_turn and not state.get('pending_send') and
             now - last >= 600 and not (base / 'invite').exists(), 'defer_busy')
+
+
+DEBUG_LINE_RE = re.compile(
+    r'build|ssh_|voice-test|stt-test|自测|排障|报错|调试|webhook|测试通过|v2\.\d|2\.\d\.\d|git\s+push|脚本.*冲突|连接器参数|临时日志',
+    re.I,
+)
+ISO_DATE_RE = re.compile(r'\b(20\d{2}-\d{2}-\d{2})\b')
+
+
+def scan_hints(text, whitelist, now):
+    """Zero-cost pre-scan highlighting likely duplicates, debug noise, and old dated lines."""
+    prot = {norm_line(x) for x in protected_lines(text, whitelist)}
+    body, _ = strip_pointer(text)
+    cutoff_day = dt.datetime.fromtimestamp(now - 14 * DAY, TZ_CST).date()
+    seen = {}
+    dups = []
+    debug_lines = []
+    old_dated = []
+    for raw in body.splitlines():
+        s = raw.strip()
+        if not s or s.startswith('#') or s.startswith('<!--'):
+            continue
+        nl = norm_line(s)
+        if nl in prot:
+            continue
+        seen[nl] = seen.get(nl, 0) + 1
+        if seen[nl] == 2 and len(dups) < 8:
+            dups.append(s[:100])
+        if DEBUG_LINE_RE.search(s):
+            debug_lines.append(s[:100])
+        m = ISO_DATE_RE.search(s)
+        if m:
+            try:
+                y, mo, d = (int(x) for x in m.group(1).split('-'))
+                if dt.date(y, mo, d) < cutoff_day:
+                    old_dated.append(s[:100])
+            except ValueError:
+                pass
+    return dict(
+        duplicate_lines=dups,
+        stale_debug_count=len(debug_lines),
+        stale_debug_samples=debug_lines[:8],
+        old_dated_count=len(old_dated),
+        old_dated_samples=old_dated[:8],
+    )
+
+
+def search_archives(home, d):
+    """Lock-free keyword search across ~/memory/archive-*.md, archive-index.md, and optional daily memory files."""
+    query = d.get('query', '')
+    if not isinstance(query, str):
+        raise Failure('invalid_config')
+    include_daily = d.get('include_daily', True)
+    if type(include_daily) is not bool:
+        raise Failure('invalid_config')
+    try:
+        cap = max(1, min(int(d.get('limit', 15)), 50))
+    except Exception:
+        raise Failure('invalid_config') from None
+    mdir = home / 'memory'
+    if not mdir.is_dir() or mdir.is_symlink():
+        return dict(status='ok', count=0, matches=[])
+    tokens = [tok for tok in query.strip().lower().split() if tok]
+    files = sorted((p for p in mdir.glob('archive-????-??.md') if p.is_file() and not p.is_symlink()), reverse=True)
+    if include_daily:
+        files += sorted((p for p in mdir.glob('????-??-??.md') if p.is_file() and not p.is_symlink()), reverse=True)[:30]
+    matches = []
+    for f in files:
+        section = ''
+        for raw in f.read_text('utf8', errors='replace').splitlines():
+            s = raw.strip()
+            if not s:
+                continue
+            if s.startswith('#'):
+                section = s.lstrip('#').strip()[:80]
+                continue
+            low = (section + ' ' + s).lower()
+            if tokens and not all(tok in low for tok in tokens):
+                continue
+            matches.append(dict(file=f.name, section=section, line=s[:240]))
+            if len(matches) >= cap:
+                return dict(status='ok', count=len(matches), matches=matches)
+    return dict(status='ok', count=len(matches), matches=matches)
+
+
+def extract_appended_tail(current_text, before_body):
+    if not before_body:
+        return None
+    cur_body, _ = strip_pointer(current_text)
+    base = before_body.rstrip('\r\n')
+    cur = cur_body.rstrip('\r\n')
+    if not cur.startswith(base):
+        return None
+    tail = cur[len(base):].lstrip('\r\n')
+    return tail if tail.strip() else None
 
 
 def growth_ran_today(base, day):
@@ -318,10 +415,17 @@ class MemoryTidy:
             lines = len(raw.decode('utf8', 'ignore').splitlines()) if raw else 0
             above = len(raw) >= s['min_bytes'] or lines >= s['min_lines']
             prop = s.get('proposal')
-            prop_view = (dict(id=prop['id'], summary=prop['summary'], old_bytes=prop['old_bytes'],
-                              new_bytes=prop['new_bytes'], shrink_pct=prop['shrink_pct'],
-                              archived_count=prop['archived_count'], expires_at=prop['expires_at'],
-                              diff=prop['diff']) if prop else None)
+            prop_view = None
+            if prop:
+                fc = bool(raw and digest(raw) != prop.get('before_hash'))
+                can_pa = bool(fc and extract_appended_tail(raw.decode('utf8', 'ignore'), prop.get('before_body')) is not None)
+                prop_view = dict(id=prop['id'], summary=prop['summary'], old_bytes=prop['old_bytes'],
+                                 new_bytes=prop['new_bytes'], shrink_pct=prop['shrink_pct'],
+                                 archived_count=prop['archived_count'], expires_at=prop['expires_at'],
+                                 diff=prop['diff'])
+                if fc:
+                    prop_view['file_changed'] = True
+                    prop_view['can_preserve_appended'] = can_pa
             return dict(status='ok', bot=self.bot, enabled=s['enabled'],
                         memory_bytes=len(raw), memory_lines=lines, above_threshold=above,
                         min_bytes=s['min_bytes'], min_lines=s['min_lines'],
@@ -343,14 +447,30 @@ class MemoryTidy:
             require(prop and d.get('proposal_id') == prop['id'] and d.get('reviewed') is True, 'no_matching_proposal')
             require(self.now <= prop['expires_at'], 'proposal_expired')
             before = safe_memory_file(self.mem_path)
-            require(digest(before) == prop['before_hash'], 'file_changed')
-            after = prop['after_text'].encode('utf8')
+            preserved = 0
+            if digest(before) == prop['before_hash']:
+                after = prop['after_text'].encode('utf8')
+            elif d.get('preserve_appended') is True:
+                cur_text = before.decode('utf8')
+                tail = extract_appended_tail(cur_text, prop.get('before_body'))
+                require(tail is not None, 'file_changed')
+                after_body, nl = strip_pointer(prop['after_text'])
+                merged = attach_pointer(after_body.rstrip('\r\n') + nl + tail + nl, prop['archive_file'], prop['date_str'])
+                merged_norms = {norm_line(x) for x in merged.splitlines() if x.strip()}
+                for pl in protected_lines(cur_text, s['whitelist']):
+                    require(norm_line(pl) in merged_norms, 'protected_line_removed')
+                after = merged.encode('utf8')
+                preserved = len([ln for ln in tail.splitlines() if ln.strip()])
+            else:
+                raise Failure('file_changed')
             arch_path, idx_path, added = self.append_archive(
                 prop['archive_file'], prop['date_str'], prop['summary'], prop['archived_items'])
             res = self.commit(before, after, dict(op='tidy', summary=prop['summary'],
                                                   archive_file=prop['archive_file'], archived_added=added))
             res.update(archive_file=arch_path, index_file=idx_path, archived_added=added,
                        shrink_pct=prop['shrink_pct'])
+            if preserved:
+                res['preserved_appended_lines'] = preserved
             return res
         manual = d.get('manual') is True
         if not manual:
@@ -364,7 +484,7 @@ class MemoryTidy:
                 return dict(status='proposal_pending', proposal=dict(
                     id=prop['id'], summary=prop['summary'], shrink_pct=prop['shrink_pct'],
                     expires_at=prop['expires_at'], diff=prop['diff']))
-            if not manual and self.now - s.get('last_tidy', -10 * DAY) < 7 * DAY:
+            if not manual and self.now - s.get('last_tidy', -10 * DAY) < 5 * DAY:
                 return dict(status='cooldown')
             raw = safe_memory_file(self.mem_path)
             text = raw.decode('utf8')
@@ -381,7 +501,8 @@ class MemoryTidy:
             return dict(status='ready', ticket=s['session']['token'], memory_bytes=len(raw),
                         memory_lines=len(lines), max_shrink_pct=s['max_shrink_pct'],
                         whitelist=s['whitelist'], archive_file=archive_file,
-                        protected_count=len(protected_lines(text, s['whitelist'])))
+                        protected_count=len(protected_lines(text, s['whitelist'])),
+                        hints=scan_hints(text, s['whitelist'], self.now))
         # cmd == 'propose'
         session = s.get('session', {})
         require(session.get('token') and d.get('ticket') == session['token']
@@ -435,6 +556,7 @@ class MemoryTidy:
             id=secrets.token_hex(8),
             summary=summary,
             before_hash=session['before_hash'],
+            before_body=old_body,
             after_text=final_text,
             archive_file=session['archive_file'],
             date_str=session['date_str'],
@@ -457,6 +579,8 @@ class MemoryTidy:
 
 
 def run(home, cmd, d, now=None):
+    if cmd == 'search':
+        return search_archives(home, d if isinstance(d, dict) else {})
     base = home / 'workspace/muse-telegram-data'
     require(base.is_dir() and not base.is_symlink() and (base / 'state.json').is_file(), 'bind_first')
     bot = read_json(base / 'state.json').get('bot')
@@ -473,7 +597,7 @@ if __name__ == '__main__':
     try:
         cmd = sys.argv[1]
         data = {}
-        if cmd in ('enable', 'config', 'begin', 'propose', 'apply', 'reject', 'undo'):
+        if cmd in ('enable', 'config', 'begin', 'propose', 'apply', 'reject', 'undo', 'search'):
             raw = sys.stdin.buffer.read(524289) if not sys.stdin.isatty() else b''
             require(len(raw) <= 524288, 'input_size')
             data = json.loads(raw or b'{}')

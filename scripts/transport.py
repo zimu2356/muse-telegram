@@ -110,7 +110,8 @@ class Telegram:
         path = self('getFile', {'file_id': file_id})['file_path']
         if not re.fullmatch(r'[A-Za-z0-9_./-]+', path) or '..' in path or path.startswith('/'):
             raise Failure('bad_file_path')
-        with request.build_opener(NoRedirect()).open(self.url(path,True), timeout=9) as response:
+        dl_timeout = 35 if limit > 8 * 1024 * 1024 else 12
+        with request.build_opener(NoRedirect()).open(self.url(path,True), timeout=dl_timeout) as response:
             data = response.read(limit+1)
         if not isinstance(data, bytes) or not 0 < len(data) <= limit:
             raise Failure('media_size')
@@ -119,16 +120,17 @@ class Telegram:
     def __call__(self, method, fields=None, voice=None):
         fields = fields or {}
         if method not in {'getMe','getWebhookInfo','getUpdates','getChat','getChatMember','getFile',
-                          'sendMessage','sendVoice','sendPhoto','sendVideo','sendDocument',
-                          'sendMediaGroup','sendSticker','sendPoll','stopPoll','sendChatAction',
+                          'sendMessage','sendVoice','sendPhoto','sendVideo','sendAnimation','sendDocument',
+                          'sendMediaGroup','sendSticker','getStickerSet','sendPoll','stopPoll','sendChatAction',
                           'deleteMessage','editMessageText','editMessageCaption',
                           'pinChatMessage','unpinChatMessage',
                           'setMySettings','setMessageReaction'}:
             raise Failure('unsupported_method')
         try:
-            ff = {'sendSticker': 'sticker', 'sendVideo': 'video', 'sendDocument': 'document'}.get(method)
+            ff = {'sendSticker': 'sticker', 'sendVideo': 'video',
+                  'sendAnimation': 'animation', 'sendDocument': 'document'}.get(method)
             body, ct = encode(fields, voice, ff)
-            large = isinstance(voice, list) or method in ('sendVideo', 'sendDocument')
+            large = isinstance(voice, list) or method in ('sendVideo', 'sendAnimation', 'sendDocument')
             timeout = max(fields.get('timeout', 0) + 12, 45) if large else fields.get('timeout', 0) + 12
             data = https(self.url(method), body, ct, timeout)
             if data.get("ok") is not True:

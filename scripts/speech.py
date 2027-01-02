@@ -7,12 +7,19 @@ import shlex
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
+from urllib import error as urlerr, request as urlreq
 from urllib.parse import urlsplit
-from transport import Failure
-from media import LIMIT
+from transport import Failure, NoRedirect
+from media import LIMIT, safe_url
 
-AUDIO_MIME = {'.ogg': 'audio/ogg', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav'}
+AUDIO_MIME = {'.ogg': 'audio/ogg', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.flac': 'audio/flac'}
+STT_PRESETS = {
+    'siliconflow': ('https://api.siliconflow.cn/v1/audio/transcriptions', 'FunAudioLLM/SenseVoiceSmall'),
+    'groq': ('https://api.groq.com/openai/v1/audio/transcriptions', 'whisper-large-v3-turbo'),
+    'openai': ('https://api.openai.com/v1/audio/transcriptions', 'whisper-1'),
+}
 WHISPER_MODEL_DIRS = (
     '~/models',
     '~/workspace/models',
@@ -197,23 +204,55 @@ def generate(root, text):
         raise Failure('voice_unavailable') from None
 
 
+def resolve_api_key(cfg):
+    key_env = cfg.get('key_env')
+    if key_env:
+        if not isinstance(key_env, str) or not re.fullmatch(r'[A-Z][A-Z0-9_]{1,48}', key_env):
+            raise Failure('stt_config')
+        import os
+        val = (os.environ.get(key_env) or '').strip()
+        if not val or any(c.isspace() for c in val):
+            raise Failure('stt_key_missing')
+        return val
+    kf = cfg.get('key_file')
+    if kf:
+        if not isinstance(kf, str) or not kf.strip():
+            raise Failure('stt_config')
+        p = Path(kf).expanduser()
+        if not p.is_file() or p.is_symlink():
+            raise Failure('stt_key_missing')
+        kv = cfg.get('key_var')
+        if kv:
+            return literal_var(str(p), kv, r'[A-Za-z0-9_./+=-]{8,256}', 'stt_key_missing')
+        lines = [ln.strip() for ln in p.read_text('utf-8').splitlines() if ln.strip() and not ln.strip().startswith('#')]
+        if len(lines) != 1 or any(c.isspace() for c in lines[0]) or not 8 <= len(lines[0]) <= 256:
+            raise Failure('stt_key_missing')
+        return lines[0]
+    raise Failure('stt_key_missing')
+
+
 def validate_stt(cfg):
     mode = cfg.get('mode')
-    if mode not in ('local', 'ssh', 'whisper'):
+    if mode not in ('local', 'ssh', 'whisper', 'api'):
         raise Failure('stt_config')
     if 'language' in cfg:
         if not isinstance(cfg['language'], str) or not re.fullmatch(r'[a-zA-Z-]{2,12}', cfg['language']):
             raise Failure('stt_config')
     if mode == 'whisper':
         binary = cfg.get('binary', 'whisper-cli')
-        if binary not in ('whisper-cli', 'whisper'):
+        if binary not in ('whisper-cli', 'whisper', 'faster-whisper'):
             raise Failure('stt_config')
         if binary == 'whisper-cli':
             mf = cfg.get('model_file')
             if not isinstance(mf, str) or not Path(mf).expanduser().is_file():
                 raise Failure('stt_model_missing')
-        elif 'model' in cfg:
-            if not isinstance(cfg['model'], str) or not re.fullmatch(r'[a-zA-Z0-9_.-]{1,40}', cfg['model']):
+        else:
+            if 'model' in cfg:
+                if not isinstance(cfg['model'], str) or not re.fullmatch(r'[a-zA-Z0-9_./-]{1,64}', cfg['model']):
+                    raise Failure('stt_config')
+            if 'device' in cfg and cfg['device'] not in ('cpu', 'cuda', 'auto'):
+                raise Failure('stt_config')
+            if 'compute_type' in cfg and cfg['compute_type'] not in ('int8', 'float16', 'float32', 'default'):
                 raise Failure('stt_config')
         return
     check_endpoint(cfg.get('endpoint'), 'stt_endpoint')
@@ -221,10 +260,57 @@ def validate_stt(cfg):
     if fmt not in ('multipart', 'raw'):
         raise Failure('stt_config')
     for k in ('file_field', 'text_field', 'model'):
-        if k in cfg and (not isinstance(cfg[k], str) or not re.fullmatch(r'[a-zA-Z0-9_.-]{1,64}', cfg[k])):
+        if k in cfg and (not isinstance(cfg[k], str) or not re.fullmatch(r'[a-zA-Z0-9_./-]{1,96}', cfg[k])):
             raise Failure('stt_config')
-    if mode == 'ssh':
+    if mode == 'api':
+        if not safe_url(cfg.get('endpoint', ''), allow_http=False):
+            raise Failure('stt_endpoint')
+        resolve_api_key(cfg)
+    elif mode == 'ssh':
         check_ssh(cfg, 'stt_config')
+
+
+def to_wav_16k(audio_path, dest_wav):
+    if not shutil.which('ffmpeg'):
+        return None
+    cmd = ['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(audio_path),
+           '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(dest_wav)]
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=18)
+        if res.returncode == 0 and Path(dest_wav).is_file() and Path(dest_wav).read_bytes()[:4] == b'RIFF':
+            return Path(dest_wav)
+    except Exception:
+        pass
+    return None
+
+
+def post_stt_api(cfg, payload, content_type, timeout=28):
+    key = resolve_api_key(cfg)
+    req = urlreq.Request(cfg['endpoint'], data=payload, method='POST', headers={
+        'Authorization': 'Bearer ' + key,
+        'Content-Type': content_type,
+        'User-Agent': 'MuseTelegram/2.8.0',
+    })
+    try:
+        with urlreq.build_opener(NoRedirect()).open(req, timeout=timeout) as resp:
+            return resp.read(262144)
+    except urlerr.HTTPError as ex:
+        code = ex.code
+        ex.close()
+        if code in (401, 403):
+            raise Failure('stt_auth_' + str(code)) from None
+        if code == 429:
+            raise Failure('stt_rate_429') from None
+        raise Failure('stt_http_' + str(code)) from None
+    except TimeoutError:
+        raise Failure('stt_timeout') from None
+    except Exception:
+        raise Failure('stt_unavailable') from None
+
+
+def clean_stt_text(text):
+    t = re.sub(r'\[BLANK_AUDIO\]|\(blank audio\)', '', str(text or ''), flags=re.I).strip()
+    return t[:2000]
 
 
 def build_multipart(audio_bytes, ext, cfg):
@@ -253,10 +339,22 @@ def parse_stt_output(raw, text_field='text'):
         try:
             obj = json.loads(body)
             if isinstance(obj, dict) and isinstance(obj.get(text_field), str):
-                return obj[text_field].strip()[:2000]
+                return clean_stt_text(obj[text_field])
         except ValueError:
             pass
-    return body[:2000]
+    return clean_stt_text(body)
+
+
+def has_faster_whisper():
+    py = shutil.which('python3') or sys.executable
+    if not py:
+        return False
+    try:
+        res = subprocess.run([py, '-c', 'import faster_whisper'],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        return res.returncode == 0
+    except Exception:
+        return False
 
 
 def transcribe(root, audio_path):
@@ -269,17 +367,39 @@ def transcribe(root, audio_path):
         ext = audio_path.suffix.lower()
         if cfg['mode'] == 'whisper':
             binary = cfg.get('binary', 'whisper-cli')
+            if binary == 'faster-whisper':
+                py = shutil.which('python3') or sys.executable
+                if not py:
+                    raise Failure('missing_stt_tool')
+                code = (
+                    'import sys; from faster_whisper import WhisperModel; '
+                    'm=WhisperModel(sys.argv[2],device=sys.argv[3],compute_type=sys.argv[4]); '
+                    'kw={"language":sys.argv[5]} if sys.argv[5] else {}; '
+                    'segs,_=m.transcribe(sys.argv[1],**kw); '
+                    'print(" ".join(s.text.strip() for s in segs if s.text.strip()))'
+                )
+                cmd = [py, '-c', code, str(audio_path), cfg.get('model', 'small'),
+                       cfg.get('device', 'cpu'), cfg.get('compute_type', 'int8'), cfg.get('language', '')]
+                out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     timeout=45, check=True).stdout
+                return parse_stt_output(out)
             exe = shutil.which(binary)
             if not exe:
                 raise Failure('missing_stt_tool')
             if binary == 'whisper-cli':
-                cmd = [exe, '-m', str(Path(cfg['model_file']).expanduser()), '-nt', '-np']
-                if cfg.get('language'):
-                    cmd += ['-l', cfg['language']]
-                cmd += ['-f', str(audio_path)]
-                out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                     timeout=25, check=True).stdout
-                return parse_stt_output(out)
+                with tempfile.TemporaryDirectory() as tmp:
+                    src = audio_path
+                    if ext != '.wav':
+                        converted = to_wav_16k(audio_path, Path(tmp) / 'in.wav')
+                        if converted:
+                            src = converted
+                    cmd = [exe, '-m', str(Path(cfg['model_file']).expanduser()), '-nt', '-np']
+                    if cfg.get('language'):
+                        cmd += ['-l', cfg['language']]
+                    cmd += ['-f', str(src)]
+                    out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                         timeout=25, check=True).stdout
+                    return parse_stt_output(out)
             with tempfile.TemporaryDirectory() as tmp:
                 cmd = [exe, str(audio_path), '--output_format', 'txt', '--output_dir', tmp]
                 if cfg.get('model'):
@@ -289,8 +409,23 @@ def transcribe(root, audio_path):
                 subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                timeout=35, check=True)
                 txt = Path(tmp) / (audio_path.stem + '.txt')
-                return txt.read_text('utf-8', 'replace').strip()[:2000] if txt.is_file() else ''
+                return clean_stt_text(txt.read_text('utf-8', 'replace')) if txt.is_file() else ''
         data = audio_path.read_bytes()
+        if cfg['mode'] == 'api':
+            payload, ct = build_multipart(data, ext, cfg)
+            try:
+                out = post_stt_api(cfg, payload, ct, timeout=28)
+            except Failure as ex:
+                if ex.code == 'stt_http_400' and ext != '.wav' and shutil.which('ffmpeg'):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        wav = to_wav_16k(audio_path, Path(tmp) / 'in.wav')
+                        if not wav:
+                            raise
+                        p2, ct2 = build_multipart(wav.read_bytes(), '.wav', cfg)
+                        out = post_stt_api(cfg, p2, ct2, timeout=28)
+                else:
+                    raise
+            return parse_stt_output(out, cfg.get('text_field', 'text'))
         if cfg.get('format', 'multipart') == 'raw':
             payload, ct = data, AUDIO_MIME.get(ext, 'application/octet-stream')
         else:
@@ -348,10 +483,10 @@ def test_stt(root, audio_path=None):
 
 
 def auto_stt(root, opts):
-    """One-click STT setup: auto-detect local whisper or inherit SSH settings from voice.json."""
+    """One-click STT setup: cloud API presets (siliconflow/groq/openai/api), voice.json SSH reuse, local HTTP, or offline whisper/faster-whisper."""
     opts = opts if isinstance(opts, dict) else {}
     preset = opts.get('preset', '')
-    if preset not in ('', 'auto', 'whisper', 'same-ssh', 'local'):
+    if preset not in ('', 'auto', 'whisper', 'faster-whisper', 'same-ssh', 'local', 'api', 'siliconflow', 'groq', 'openai'):
         raise Failure('stt_config')
     lang = opts.get('language', 'zh')
     voice_cfg = None
@@ -363,9 +498,22 @@ def auto_stt(root, opts):
             voice_cfg = None
     voice_is_ssh = isinstance(voice_cfg, dict) and voice_cfg.get('mode', 'ssh') == 'ssh'
     endpoint = opts.get('endpoint', '').strip() if isinstance(opts.get('endpoint'), str) else ''
+    has_key = bool(opts.get('key_file') or opts.get('key_env'))
 
     cfg = None
-    if preset == 'same-ssh' or (preset in ('', 'auto') and endpoint and voice_is_ssh):
+    if preset in STT_PRESETS or preset == 'api' or (preset in ('', 'auto') and has_key):
+        ep, def_model = STT_PRESETS.get(preset, (endpoint, opts.get('model', '')))
+        ep = endpoint or ep
+        if not ep:
+            raise Failure('stt_endpoint')
+        cfg = {'mode': 'api', 'endpoint': ep, 'language': lang}
+        mdl = opts.get('model') or def_model
+        if mdl:
+            cfg['model'] = mdl
+        for k in ('key_file', 'key_var', 'key_env', 'file_field', 'text_field'):
+            if k in opts:
+                cfg[k] = opts[k]
+    elif preset == 'same-ssh' or (preset in ('', 'auto') and endpoint and voice_is_ssh):
         if not voice_is_ssh:
             raise Failure('voice_config_missing')
         if not endpoint:
@@ -389,8 +537,13 @@ def auto_stt(root, opts):
         for k in ('file_field', 'text_field', 'model'):
             if k in opts:
                 cfg[k] = opts[k]
+    elif preset == 'faster-whisper':
+        if not has_faster_whisper():
+            raise Failure('missing_stt_tool')
+        cfg = {'mode': 'whisper', 'binary': 'faster-whisper', 'model': opts.get('model', 'small'),
+               'device': opts.get('device', 'cpu'), 'compute_type': opts.get('compute_type', 'int8'), 'language': lang}
     else:
-        # Whisper auto-detect (preset in ('', 'auto', 'whisper'))
+        # Whisper auto-detect (whisper-cli -> whisper -> faster-whisper)
         wcli = shutil.which('whisper-cli')
         wpy = shutil.which('whisper')
         model_file = opts.get('model_file')
@@ -400,14 +553,19 @@ def auto_stt(root, opts):
                 cfg = {'mode': 'whisper', 'binary': 'whisper-cli', 'model_file': str(mf), 'language': lang}
         if cfg is None and wpy:
             cfg = {'mode': 'whisper', 'binary': 'whisper', 'model': opts.get('model', 'small'), 'language': lang}
+        if cfg is None and has_faster_whisper():
+            cfg = {'mode': 'whisper', 'binary': 'faster-whisper', 'model': opts.get('model', 'small'),
+                   'device': opts.get('device', 'cpu'), 'compute_type': opts.get('compute_type', 'int8'), 'language': lang}
         if cfg is None:
             if preset == 'whisper':
                 raise Failure('stt_model_missing' if wcli else 'missing_stt_tool')
             return dict(
                 status='needs_endpoint' if voice_is_ssh else 'needs_config',
                 whisper_found=False,
+                faster_whisper_found=False,
                 voice_ssh_detected=voice_is_ssh,
-                hint=('same-ssh' if voice_is_ssh else 'local_or_whisper'),
+                presets=['siliconflow', 'groq', 'openai', 'same-ssh', 'local', 'whisper', 'faster-whisper'],
+                hint=('same-ssh' if voice_is_ssh else 'siliconflow_or_whisper'),
             )
     validate_stt(cfg)
     tmp = root / 'stt.tmp'
@@ -418,6 +576,8 @@ def auto_stt(root, opts):
         out['binary'] = cfg['binary']
     else:
         out['endpoint'] = cfg['endpoint']
+    if cfg.get('model'):
+        out['model'] = cfg['model']
     if opts.get('test', True) is True:
         try:
             test_stt(root)

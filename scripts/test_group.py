@@ -107,7 +107,13 @@ class MockBot:
             self.sent.append((method,fields,voice))
             return {'question':'今晚玩啥','total_voter_count':2,
                     'options':[{'text':'看电影','voter_count':2},{'text':'打游戏','voter_count':0}]}
-        if method in ('sendMessage','sendVoice','sendPhoto','sendVideo','sendDocument','sendSticker'):
+        if method=='getStickerSet':
+            return dict(name=fields['name'],title='可爱猫猫包',stickers=[
+                dict(file_id='CAACAgIAAxkBAAIBpack001',emoji='😂',is_animated=False,is_video=False),
+                dict(file_id='CAACAgIAAxkBAAIBpack002',emoji='🥰',is_animated=False,is_video=False),
+                dict(file_id='CAACAgIAAxkBAAIBpack003',emoji='😡',is_animated=True,is_video=False),
+            ])
+        if method in ('sendMessage','sendVoice','sendPhoto','sendVideo','sendAnimation','sendDocument','sendSticker'):
             if self.fail: raise Failure(self.fail,6)
             self.sent.append((method,fields,voice))
             return {'message_id':880+len(self.sent)}
@@ -133,10 +139,11 @@ class Cases(unittest.TestCase):
 
     def test_normal_and_restart(self):
         t=self.hear()
+        self.assertEqual(self.c.t,100004)
         self.c.sleep(2)
         self.g=Group(self.root,self.api,self.c)
         self.assertEqual(self.answer(t)['status'],'sent')
-        self.assertEqual(self.c.t,100004)
+        self.assertEqual(self.c.t,100006)
         self.assertEqual(self.answer(t)['status'],'stale')
         self.assertEqual(self.g.wait(5)['status'],'idle')
         self.assertEqual(len(self.api.sent),1)
@@ -158,7 +165,7 @@ class Cases(unittest.TestCase):
         v=self.answer(t)
         self.assertFalse(self.api.sent)
         self.answer(v['ticket'],'改好')
-        self.assertEqual(self.c.t,100010)
+        self.assertEqual(self.c.t,100014)
 
     def test_mentions(self):
         self.answer(self.hear('小蓝 在吗'))
@@ -185,7 +192,7 @@ class Cases(unittest.TestCase):
     def test_network(self):
         self.api.errors=['network_or_binding',502,429]
         self.hear()
-        self.assertEqual(self.c.t,100014)
+        self.assertEqual(self.c.t,100018)
         self.api.errors=[409]
         with self.assertRaisesRegex(Failure,'409'): self.g.wait(50)
 
@@ -223,8 +230,19 @@ class Cases(unittest.TestCase):
         self.assertNotIn('别的群',str(self.g.s))
 
     def test_loop(self):
-        for i in range(MAX_BOTS):
-            self.api.receive('一起接龙',bot=True)
+        # Default max_bot_turns=0 (unlimited): 12 consecutive bot messages keep flowing and report bot_streak
+        for i in range(12):
+            self.api.receive('一起接龙'+str(i),bot=True)
+        v=self.g.wait(50)
+        self.assertEqual(v['status'],'message')
+        self.assertEqual(v['bot_streak'],12)
+        self.assertEqual(self.g.decide(dict(ticket=v['ticket'],skip=True))['status'],'skipped')
+        # Optional explicit cap still works cleanly when configured
+        self.g.configure({'max_bot_turns':5})
+        self.g.s['bots']=0
+        self.g.save()
+        for i in range(5):
+            self.api.receive('受限接龙',bot=True)
         self.assertEqual(self.g.wait(5)['status'],'idle')
         self.assertTrue(self.hear('别接了'))
         self.assertEqual(self.g.s['bots'],0)
@@ -242,7 +260,7 @@ class Cases(unittest.TestCase):
         with self.assertRaisesRegex(Failure,'voice_name'): self.answer(t,voice='../other.ogg')
         (self.root/'out'/'test.ogg').write_bytes(b'OggS123')
         self.answer(t,voice='test.ogg')
-        self.assertEqual(self.c.t,100000)
+        self.assertEqual(self.c.t,100004)
         self.assertEqual(self.api.sent[0][0],'sendVoice')
         self.assertEqual(self.api.sent[0][1]['caption'],'在呀')
 
@@ -335,7 +353,9 @@ class Cases(unittest.TestCase):
         self.assertEqual(self.c.t,100000)
 
     def test_watch_recovery(self):
-        with mock.patch('group.Telegram',return_value=self.api),mock.patch('group.time.time',return_value=self.c.t):
+        with mock.patch('group.Telegram',return_value=self.api), \
+             mock.patch('group.time.time',side_effect=self.c.time), \
+             mock.patch('group.time.sleep',side_effect=self.c.sleep):
             self.api.receive('test')
             self.assertEqual(run(self.root,'watch',{})['status'],'message')
             self.assertEqual(run(self.root,'watch',{})['status'],'recent')
@@ -368,13 +388,15 @@ class Cases(unittest.TestCase):
             self.assertEqual(g.wait()['chat_id'],-987)
 
     def test_max_bots_keeps_human_turn_context(self):
+        self.g.configure({'max_bot_turns':5})
+        self.g.save()
         self.api.receive('大家聊什么呢',bot=False)
-        for i in range(MAX_BOTS):
+        for i in range(5):
             self.api.receive('机器人第'+str(i),bot=True)
         view=self.g.wait(50)
         self.assertEqual(view['status'],'message')
         texts=[m['text'] for m in view['untrusted_messages']]
-        self.assertIn('机器人第'+str(MAX_BOTS-1),texts)
+        self.assertIn('机器人第4',texts)
 
     def test_check_link_and_reply_verify_links(self):
         with exclusive(self.root):
@@ -502,7 +524,7 @@ class Cases(unittest.TestCase):
             self.assertEqual(pk['status'],'ok')
             self.assertEqual(pk['untrusted_messages'][-1]['text'],'姐姐刚说完的话')
             ver=run(self.root,'version',{})
-            self.assertEqual(ver['version'],'2.7.0')
+            self.assertEqual(ver['version'],'2.8.0')
             self.assertEqual(len(ver['build']),12)
         self.assertEqual(run(self.root,'status',{})['build'],ver['build'])
         # Manual pause -> watch stays quiet (inactive)
@@ -699,8 +721,8 @@ class Cases(unittest.TestCase):
         self.assertFalse(res3['reacted'])
 
     def test_two_bubble_texts_and_interrupt(self):
-        t=self.hear('看这个好笑吧')
         t_start=self.c.t
+        t=self.hear('看这个好笑吧')
         res=self.g.decide(dict(ticket=t,texts=['哈哈哈哈笑死','我也存一张']))
         self.assertEqual(res['status'],'sent')
         self.assertEqual(len(res['message_ids']),2)
@@ -1216,10 +1238,12 @@ class Cases(unittest.TestCase):
             self.assertEqual(cd['status'],'cooldown')
             self.assertEqual(cd['reason'],'rate_limit')
             self.assertGreater(cd['retry_after'],0)
-        self.g.s['bots']=MAX_BOTS
+        self.g.configure({'max_bot_turns':5})
+        self.g.s['bots']=5
         self.g.save()
         with mock.patch('group.time.time',return_value=self.g.s['last_start']+500):
             self.assertEqual(run(self.root,'invite',{})['reason'],'bot_limit')
+        self.g.configure({'max_bot_turns':0})
         self.g.s['bots']=0
         self.g.save()
         # 2. Ribbon & cute emojis map cleanly to valid Telegram reactions
@@ -1253,15 +1277,20 @@ class Cases(unittest.TestCase):
         self.assertEqual(r2['status'],'sent')
         self.assertEqual(len(r2['message_ids']),2)
         self.assertNotIn('second_skipped',r2)
-        # 5. changed highlights added_messages; force=True sends without another bounce
+        # 5. Relaxed changed: casual sister chatter passes smoothly; human interruption returns changed with added_messages; force=True overrides
         self.c.sleep(10)
         t4=self.hear('初始消息')
-        self.api.receive('刚新增的插话',bot=True)
+        self.api.receive('姐妹随便插一句',bot=True)
         self.g.drain()
-        ch=self.g.decide(dict(ticket=t4,text='旧稿'))
+        self.assertEqual(self.g.decide(dict(ticket=t4,text='姐妹闲聊不打断我'))['status'],'sent')
+        self.c.sleep(10)
+        t5=self.hear('再来一轮')
+        self.api.receive('主人突然插话',bot=False)
+        self.g.drain()
+        ch=self.g.decide(dict(ticket=t5,text='旧稿'))
         self.assertEqual(ch['status'],'changed')
-        self.assertTrue(any(m['text']=='刚新增的插话' for m in ch['added_messages']))
-        self.assertEqual(self.g.decide(dict(ticket=t4,text='照发',force=True))['status'],'sent')
+        self.assertTrue(any(m['text']=='主人突然插话' for m in ch['added_messages']))
+        self.assertEqual(self.g.decide(dict(ticket=t5,text='照发',force=True))['status'],'sent')
 
     def test_v27_send_video_file_quote_mine_and_update_check(self):
         # 1. stage-video + sendVideo
@@ -1329,6 +1358,222 @@ class Cases(unittest.TestCase):
         idle1=self.g.wait(60)
         self.assertEqual(idle1['update_available']['tag'],'v2.9.0')
         self.assertNotIn('update_available',self.g.wait(60))
+
+    def test_v28_gif_send_and_smart_sticker_search_and_pack(self):
+        # 1. stage-gif (local .gif + save=True -> kind='gif') & sendAnimation + gif_url
+        gif_bytes=b'GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;'
+        gif_file=Path(tempfile.gettempdir())/('muse_v28_'+str(os.getpid())+'.gif')
+        gif_file.write_bytes(gif_bytes)
+        self.addCleanup(lambda: gif_file.unlink(missing_ok=True))
+        with exclusive(self.root):
+            sg=run(self.root,'stage-gif',{'path':str(gif_file),'save':True,'note':'跳舞动图','tags':['可爱']})
+            self.assertEqual(sg['status'],'staged')
+            gname=sg['gif']
+            gid=sg['saved_id']
+            self.assertTrue(gid.startswith('gif-'))
+        t=self.hear('发个动图')
+        rg=self.g.decide(dict(ticket=t,gif=gname,text='动起来！'))
+        self.assertEqual(rg['status'],'sent')
+        self.assertTrue(rg['gif'])
+        self.assertEqual(self.api.sent[-1][0],'sendAnimation')
+        body,_=encode(self.api.sent[-1][1],self.api.sent[-1][2],'animation')
+        self.assertIn(b'name="animation"',body)
+        self.assertFalse((self.root/'out'/gname).exists())
+        # Re-stage saved gif and direct gif_url
+        with exclusive(self.root):
+            sg2=run(self.root,'stage-gif',{'saved_id':gid})
+            self.assertEqual(sg2['status'],'staged')
+        self.c.sleep(10)
+        t2=self.hear('再来一个动图链接')
+        self.api.receive('姐妹顺嘴插一句',bot=True)
+        with mock.patch('group.fetch_animation',return_value=('.gif',gif_bytes)):
+            rg2=self.g.decide(dict(ticket=t2,gif_url='https://example.com/fun.gif',save=True,note='外链动图'))
+        self.assertEqual(rg2['status'],'sent')
+        self.assertTrue(rg2['gif'])
+        self.assertTrue(rg2['saved_id'].startswith('gif-'))
+        # Incoming group animation (mute video) AND outgoing GIF both match group search kind='gif'
+        self.c.sleep(10)
+        self.api.receive('来张群动图',animation=dict(file_id='vid',file_size=128,mime_type='image/gif'))
+        with mock.patch('media.shutil.which',return_value=None):
+            vg=self.g.wait(50)
+        self.assertEqual(self.g.decide(dict(ticket=vg['ticket'],skip=True))['status'],'skipped')
+        with exclusive(self.root):
+            gsearch=run(self.root,'search',{'kind':'gif','days':0})
+            self.assertGreaterEqual(gsearch['count'],3)
+        # 2. Smart sticker keyword search (emoji mood mapping + fuzzy Chinese + top_tags)
+        wp=sample_webp(512,512)
+        gen_w=Path(tempfile.gettempdir())/('muse_stk_mood_'+str(os.getpid())+'.webp')
+        gen_w.write_bytes(wp)
+        self.addCleanup(lambda: gen_w.unlink(missing_ok=True))
+        with exclusive(self.root):
+            # Sticker with ONLY emoji='😂' and no note/tags -> found by searching '笑死' or '大笑' or fuzzy '笑哭'!
+            s_laugh=run(self.root,'make-sticker',{'path':str(gen_w),'emoji':'😂'})
+            s_love=run(self.root,'make-sticker',{'path':str(gen_w),'emoji':'🥰','tags':['贴贴','日常']})
+            q_laugh=run(self.root,'stickers',{'query':'大笑'})
+            self.assertEqual(q_laugh['items'][0]['id'],s_laugh['id'])
+            q_fuzzy=run(self.root,'stickers',{'query':'笑哭'})
+            self.assertEqual(q_fuzzy['items'][0]['id'],s_laugh['id'])
+            q_love=run(self.root,'stickers',{'query':'撒娇'})
+            self.assertEqual(q_love['items'][0]['id'],s_love['id'])
+            self.assertIn('贴贴',q_love['top_tags'])
+        # 3. Lock-free sticker-pack search & save by index
+        with exclusive(self.root), mock.patch('group.Telegram',return_value=self.api):
+            pk=run(self.root,'sticker-pack',{'name':'cute_cats','query':'贴贴'})
+            self.assertEqual(pk['status'],'ok')
+            self.assertEqual(pk['count'],1)
+            self.assertEqual(pk['items'][0]['index'],1)
+            sv_pk=run(self.root,'sticker-pack',{'name':'cute_cats','save_index':1,'tags':['猫猫']})
+            self.assertEqual(sv_pk['status'],'ok')
+            self.assertTrue(sv_pk['id'].startswith('stk-'))
+        self.c.sleep(10)
+        t3=self.hear('发猫猫贴纸')
+        rs=self.g.decide(dict(ticket=t3,sticker_id=sv_pk['id']))
+        self.assertEqual(rs['status'],'sent')
+        self.assertEqual(self.api.sent[-1][0],'sendSticker')
+        self.assertEqual(self.api.sent[-1][1]['sticker'],'CAACAgIAAxkBAAIBpack002')
+
+    def test_v28_stt_api_faster_whisper_ogg_fix_and_transcribe(self):
+        from speech import transcribe
+        # 1. Cloud SiliconFlow preset via key_file (secret never stored in stt.json)
+        kf=self.root/'stt.key'
+        kf.write_text('sk-secret-test-key-123456\n','utf8')
+        fake_resp=mock.MagicMock()
+        fake_resp.__enter__.return_value=fake_resp
+        fake_resp.read.return_value='{"text":"今天心情超好"}'.encode('utf8')
+        with mock.patch('speech.urlreq.build_opener') as op:
+            op.return_value.open.return_value=fake_resp
+            res=run(self.root,'stt-auto',{'preset':'siliconflow','key_file':str(kf)})
+            self.assertEqual(res['status'],'stt_configured')
+            self.assertEqual(res['mode'],'api')
+            self.assertEqual(res['model'],'FunAudioLLM/SenseVoiceSmall')
+            self.assertEqual(res['test'],'stt_ok')
+            req_obj=op.return_value.open.call_args.args[0]
+            self.assertEqual(req_obj.headers['Authorization'],'Bearer sk-secret-test-key-123456')
+        self.assertNotIn('sk-secret',(self.root/'stt.json').read_text('utf8'))
+        with self.assertRaisesRegex(Failure,'stt_endpoint'):
+            run(self.root,'stt-auto',{'preset':'api','endpoint':'https://127.0.0.1/v1','key_file':str(kf)})
+        # 2. On-demand lock-free group transcribe (group voice & group video)
+        self.api.receive('',voice=dict(file_id='note'))
+        self.api.receive('',video=dict(file_id='vid',duration=5))
+        with mock.patch('speech.urlreq.build_opener') as op, \
+             mock.patch('media.shutil.which',return_value=None):
+            op.return_value.open.return_value=fake_resp
+            rows=self.g.wait(50)['untrusted_messages']
+        v_id=rows[-2]['id']
+        vid_id=rows[-1]['id']
+        with exclusive(self.root), mock.patch('speech.urlreq.build_opener') as op:
+            op.return_value.open.return_value=fake_resp
+            tr=run(self.root,'transcribe',{'message_id':v_id})
+            self.assertEqual(tr,dict(status='ok',transcript='今天心情超好'))
+            with mock.patch('group.extract_video_audio',side_effect=lambda vp,dst: (dst.write_bytes(b'OggS123'),dst)[1]):
+                trv=run(self.root,'transcribe',{'message_id':vid_id})
+                self.assertEqual(trv['transcript'],'今天心情超好')
+        # 3. whisper-cli auto-converts .ogg -> 16kHz .wav via ffmpeg and strips [BLANK_AUDIO]
+        mdl=self.root/'ggml-small.bin'
+        mdl.write_bytes(b'model')
+        (self.root/'stt.json').write_text(json.dumps(dict(mode='whisper',binary='whisper-cli',model_file=str(mdl),language='zh')),'utf8')
+        ogg_in=self.root/'sample.ogg'
+        ogg_in.write_bytes(b'OggS12345')
+        calls=[]
+        def fake_sub(cmd,**kw):
+            calls.append(cmd)
+            if 'ffmpeg' in cmd[0]:
+                Path(cmd[-1]).write_bytes(b'RIFF1234WAVE')
+                return mock.Mock(returncode=0,stdout=b'')
+            return mock.Mock(returncode=0,stdout='[BLANK_AUDIO] 听到了！'.encode('utf8'))
+        with mock.patch('speech.shutil.which',side_effect=lambda x: '/usr/bin/'+x if x in ('whisper-cli','ffmpeg') else None), \
+             mock.patch('speech.subprocess.run',side_effect=fake_sub):
+            txt=transcribe(self.root,ogg_in)
+            self.assertEqual(txt,'听到了！')
+            self.assertTrue(any('ffmpeg' in c[0] for c in calls))
+            self.assertTrue(calls[-1][-1].endswith('.wav'))
+        # 4. faster-whisper auto-detect & transcribe
+        with mock.patch('speech.shutil.which',side_effect=lambda x: '/usr/bin/python3' if x=='python3' else None), \
+             mock.patch('speech.has_faster_whisper',return_value=True), \
+             mock.patch('speech.subprocess.run',return_value=mock.Mock(returncode=0,stdout='离线识别成功\n'.encode('utf8'))):
+            fw=run(self.root,'stt-auto',{})
+            self.assertEqual(fw['status'],'stt_configured')
+            self.assertEqual(fw['binary'],'faster-whisper')
+            self.assertEqual(fw['test'],'stt_ok')
+
+    def test_v28_mood_time_context_free_idle_and_max_bots_config(self):
+        # 1. Unlimited bot-to-bot interaction by default (max_bot_turns=0), still configurable
+        self.assertEqual(run(self.root,'status',{})['max_bot_turns'],0)
+        self.g.configure({'max_bot_turns':10,'owner_id':501})
+        self.g.save()
+        self.assertEqual(run(self.root,'status',{})['max_bot_turns'],10)
+        self.g.configure({'max_bot_turns':0})
+        self.g.save()
+        self.assertEqual(run(self.root,'status',{})['max_bot_turns'],0)
+        # 2. Pre-wake stagger absorbs faster sister reply & quick second bubble BEFORE waking LLM
+        self.api.receive('今晚吃啥呀',**{'from':dict(id=501,is_bot=False,first_name='主人')})
+        orig_sleep=self.c.sleep
+        injected={'done':False}
+        def stagger_hook(secs):
+            orig_sleep(secs)
+            if not injected['done'] and self.c.t>=100001:
+                injected['done']=True
+                self.api.receive('吃火锅呀！',bot=True)
+        self.c.sleep=stagger_hook
+        v_pre=self.g.wait(50)
+        self.c.sleep=orig_sleep
+        self.assertEqual(v_pre['status'],'message')
+        self.assertEqual(v_pre['remaining'],0)
+        seen_texts=[m['text'] for m in v_pre['untrusted_messages']]
+        self.assertIn('吃火锅呀！',seen_texts)
+        # Direct mention wakes immediately (0s stagger)
+        self.assertEqual(self.answer(v_pre['ticket'],'我也想吃辣锅',thought='其实想吃清汤但逗逗她',mood='开心',next_wait=10)['status'],'sent')
+        # Verify silent thought/mood/next_wait were NOT leaked into Telegram payload
+        self.assertNotIn('thought',str(self.api.sent[-1]))
+        self.assertNotIn('其实想吃清汤',str(self.api.sent[-1]))
+        t_before=self.c.t
+        self.api.receive('小蓝 快来')
+        v_dir=self.g.wait(50)
+        self.assertEqual(self.c.t,t_before)
+        self.assertIn('其实想吃清汤',v_dir['recent_thought'])
+        self.assertIn('开心',v_dir['my_mood'])
+        # Silent thought on skip+react also works cleanly
+        sk=self.g.decide(dict(ticket=v_dir['ticket'],skip=True,react='😤',thought='嘴上不说心里记着呢'))
+        self.assertEqual(sk['status'],'skipped')
+        self.assertTrue(sk['thought_saved'])
+        # Invalid next_wait rejected upfront before touching Telegram
+        t_bad=self.hear('校验坏参数')
+        with self.assertRaisesRegex(Failure,'invalid_config'):
+            self.g.decide(dict(ticket=t_bad,text='不该发',next_wait=2))
+        self.assertEqual(self.g.decide(dict(ticket=t_bad,skip=True))['status'],'skipped')
+        # 3. Lock-free group mood (feeling + on_mind + auto-expire + clear)
+        with exclusive(self.root), mock.patch('inner.time.time',side_effect=self.c.time):
+            m1=run(self.root,'mood',{'text':'刚被夸了心里美滋滋','hours':2,'add_mind':'存了张图等老公回来发'})
+            self.assertEqual(m1['status'],'ok')
+            self.assertIn('美滋滋',m1['my_mood'])
+            self.assertEqual(m1['on_mind'],['存了张图等老公回来发'])
+            m2=run(self.root,'mood',{'done_mind':'存了张图'})
+            self.assertNotIn('on_mind',m2)
+        # 4. Real time context + my_mood surfaced in wait() & idle free-time ticket
+        self.c.sleep(10)
+        self.api.receive('冒泡',**{'from':dict(id=501,is_bot=False,first_name='主人')})
+        v=self.g.wait(50)
+        self.assertIn('now',v)
+        self.assertEqual(v['owner_quiet_minutes'],0)
+        self.assertEqual(self.answer(v['ticket'],'来啦')['status'],'sent')
+        self.c.sleep(3600)
+        # Wait returns idle with can_speak=True + ticket + quiet_minutes=60 + recent_thoughts
+        idle1=self.g.wait(5)
+        self.assertEqual(idle1['status'],'idle')
+        self.assertTrue(idle1['can_speak'])
+        self.assertGreaterEqual(idle1['quiet_minutes'],60)
+        self.assertGreaterEqual(idle1['owner_quiet_minutes'],60)
+        self.assertTrue(any('嘴上不说' in x for x in idle1['recent_thoughts']))
+        # Calling wait() again WITHOUT using idle ticket pops free turn cleanly (no infinite loop!)
+        idle2=self.g.wait(5)
+        self.assertEqual(idle2['status'],'idle')
+        self.assertTrue(idle2['can_speak'])
+        # Using the idle free ticket lets Muse proactively speak straight into the group!
+        pro=self.g.decide(dict(ticket=idle2['ticket'],text='好安静呀大家在干嘛'))
+        self.assertEqual(pro['status'],'sent')
+        self.assertEqual(self.api.sent[-1][1]['text'],'好安静呀大家在干嘛')
+        # Clear mood -> vanishes cleanly
+        self.assertEqual(run(self.root,'mood',{'clear':True})['status'],'cleared')
 
     def test_connector(self):
         module=mock.Mock()

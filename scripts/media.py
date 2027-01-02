@@ -36,7 +36,7 @@ PROXY_RANGES = (
     ipaddress.ip_network('198.18.0.0/15'),  # RFC 2544 / transparent proxy Fake-IP
     ipaddress.ip_network('100.64.0.0/10'),  # RFC 6598 / CGNAT & cloud egress
 )
-USER_AGENT = 'Mozilla/5.0 (compatible; MuseTelegram/2.7.0)'
+USER_AGENT = 'Mozilla/5.0 (compatible; MuseTelegram/2.8.0)'
 CAPTION_COLORS = {
     'white': ('#FFFFFF', '#000000'),
     'yellow': ('#FFE600', '#000000'),
@@ -426,6 +426,44 @@ def fetch_photo(url):
     return ext, data
 
 
+def fetch_animation(url):
+    """Fetch a public HTTPS GIF or MP4 animation (including X animated_gif posts), <=20 MiB."""
+    if not safe_url(url, allow_http=False):
+        raise Failure('gif_url_invalid')
+    tid = x_status_id(url)
+    if tid:
+        try:
+            syn_url = 'https://cdn.syndication.twimg.com/tweet-result?id=%s&lang=zh&token=%s' % (tid, x_token(tid))
+            resp, _ = open_public(syn_url, timeout=6, allow_http=False, max_redirects=2, accept='application/json')
+            with resp:
+                obj = json.loads(resp.read(262144).decode('utf-8', 'replace'))
+            mp4s = []
+            for item in (obj.get('mediaDetails') or []):
+                if isinstance(item, dict) and item.get('type') in ('animated_gif', 'video'):
+                    for v in ((item.get('video_info') or {}).get('variants') or []):
+                        if isinstance(v, dict) and v.get('content_type') == 'video/mp4' and safe_url(v.get('url', ''), allow_http=False):
+                            mp4s.append((int(v.get('bitrate') or 0), v['url']))
+            if mp4s:
+                mp4s.sort(key=lambda x: x[0], reverse=True)
+                url = mp4s[0][1]
+        except Exception:
+            pass
+    try:
+        resp, _ = open_public(url, method='GET', timeout=12, allow_http=False, max_redirects=4)
+        with resp:
+            data = resp.read(VIDEO_LIMIT + 1)
+    except Failure:
+        raise
+    except Exception:
+        raise Failure('gif_fetch_failed') from None
+    if not data or len(data) > VIDEO_LIMIT:
+        raise Failure('gif_size')
+    ext = '.mp4' if data[4:8] == b'ftyp' else extension(data)
+    if ext not in ('.gif', '.mp4'):
+        raise Failure('gif_format')
+    return ext, data
+
+
 def clean_filename(name):
     if not isinstance(name, str):
         return ''
@@ -436,7 +474,7 @@ def clean_filename(name):
 
 def doc_extension(data, file_name=''):
     ext = extension(data)
-    if ext in ('.jpg', '.png', '.webp', '.ogg', '.mp3', '.m4a', '.wav', '.flac'):
+    if ext in ('.jpg', '.png', '.webp', '.ogg', '.mp3', '.m4a', '.wav', '.flac', '.webm'):
         return ext
     if data.startswith(b'%PDF-'):
         return '.pdf'

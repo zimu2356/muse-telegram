@@ -30,18 +30,20 @@
 
 ## 整理流程（`begin` → `propose` → 审核 `diff` → `apply` / `reject`）
 
-1. **开场**：运行 `memory begin`（定时自动传 `{}`；主人私聊临时手动要求整理可传 `{"manual":true}` 跳过周冷却与阈值检查）。返回 `paused`、`defer_busy`、`defer_growth_day`、`below_threshold`、`cooldown` 或 `proposal_pending` 即安静结束。
-2. **生成待审提案**：读取 `~/MEMORY.md`，只挑出真正过期的调试流水、已完成一次性任务或冗余旧记录放入 `archived_items`，其余精简合并为 `new_content`（不碰白名单与珍贵共同记忆，单次瘦身 ≤30%），调用 `memory propose`：
+1. **开场**：运行 `memory begin`（定时自动传 `{}`，周冷却 5 天避免白天晚确认导致隔周跳过；主人私聊临时手动要求整理可传 `{"manual":true}` 跳过冷却与阈值检查）。返回 `paused`、`defer_busy`（自动忽略闲置 `free:true` 空闲票）、`defer_growth_day`、`below_threshold`、`cooldown` 或 `proposal_pending` 即安静结束。返回 `ready` 时还会自动附带 **`hints` 预扫描**（站内重复行、疑似旧插件排障/报错流水、超 14 天非白名单旧日期行），方便一眼锁定废料。
+2. **生成待审提案**：结合 `hints` 读取 `~/MEMORY.md`，只挑出真正过期的调试流水、已完成一次性任务或冗余旧记录放入 `archived_items`，其余精简合并为 `new_content`（不碰白名单与珍贵共同记忆，单次瘦身 ≤30%），调用 `memory propose`：
 
 ```json
 {"ticket":"本次ticket","summary":"归档旧版群聊插件排障记录","new_content":"整理后的MEMORY正文...","archived_items":[{"topic":"旧插件调试","lines":["- 2026-12-30 调试旧版脚本日志"]}]}
 ```
 
-返回 `status:"proposed"` 和完整逐行 `diff`（此时 `~/MEMORY.md` 尚未被修改）。次日北京时间 09:00–22:00 空闲唤醒时 `wait` 会一次性带出 `memory_proposal_reminder` 提醒查看，`group status` 与 `memory status` 随时可见。
+返回 `status:"proposed"` 和完整逐行 `diff`（此时 `~/MEMORY.md` 尚未被修改）。提案有效期内每天北京时间 09:00–22:00 首次空闲唤醒时 `wait` 都会附带 `memory_proposal_reminder` 提醒查看，`group status` 与 `memory status` 随时可见。
 
 3. **确认落盘或驳回**：
-   - 亲眼看完 `diff` 确认无误：运行 `memory apply`，stdin 传 `{"proposal_id":"提案id","reviewed":true}`。返回 `verified` 表示已归档、更新索引、备份并原子更新 `~/MEMORY.md`。
+   - 亲眼看完 `diff` 确认无误：运行 `memory apply`，stdin 传 `{"proposal_id":"提案id","reviewed":true}`。返回 `verified` 表示已归档、更新索引、备份并原子更新 `~/MEMORY.md`。若等待确认期间平台仅在 `MEMORY.md` **末尾纯追加了新行**（`memory status` 显示 `can_preserve_appended:true`），可传 `{"proposal_id":"提案id","reviewed":true,"preserve_appended":true}` 无损保留新增行并完成归档；若原文中间已被改过则依然安全中止。
    - 觉得删多了或不想动：运行 `memory reject`，stdin 传 `{"proposal_id":"提案id"}`。
-4. **撤回与暂停**：
+4. **随时秒查归档（`memory search` · 无锁）**：
+   - 归档出去的记忆绝不会沉海底：随时可无锁运行 `memory search`，stdin 传 `{"query":"关键词","limit":15,"include_daily":true}` 检索 `~/memory/archive-*.md` 与近期按天记录；同时群聊 `wait` 的被动联想闪回（`recalled`）也会自动扫描最近 2 个月归档，真正做到**瘦身不失忆**。
+5. **撤回与暂停**：
    - 主人私聊要求撤回：先确认次数，运行 `memory undo`，stdin 传 `{"owner_confirmed":true}`（字节级恢复原 `~/MEMORY.md`，归档文件保留不删，并自动暂停整理）。
    - 暂停：运行 `memory pause` 并停用 `muse-memory-<bot>` 定时任务。

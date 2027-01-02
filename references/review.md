@@ -8,9 +8,9 @@
 
 - Muse 平台启动会话时原生自动加载 `~/SOUL.md` 等根目录文件，**不会自动读取新建的 `~/HABITS.md`**。
 - 因此本技能默认把 `soul`（喜好、取舍）和 `habit`（稳定习惯）统一写入 `~/SOUL.md` 末尾的 `<!-- muse-growth:start -->` 到 `<!-- muse-growth:end -->` 受控区块，保证平时每次对话都能真正读到，不新建平台不读的空文件。
-- 原文一字不动，受控区块合计最多 **8 条**、总计不超过 **420 字**，单条不超过 **72 字**。绝不触碰 `IDENTITY.md`、`MEMORY.md`、`AGENTS.md`、`USER.md`、`HEARTBEAT.md` 等其他原生文件。
+- 原文一字不动，受控区块合计最多 **16 条**、总计不超过 **900 字**，单条不超过 **72 字**。绝不触碰 `IDENTITY.md`、`MEMORY.md`、`AGENTS.md`、`USER.md`、`HEARTBEAT.md` 等其他原生文件。
 - **默认先看一眼再落盘（`require_review: true`）**：半夜复盘即使攒够证据，也只生成待审提案（`proposal`），**绝不半夜悄悄改动 `~/SOUL.md`**；等本人看过具体句子并明确确认后，才由 `apply` 真正写入。
-- 仅当某账号已有 `~/HABITS.md`、确认会被稳定读取且主人要求分文件存放时，才在 `enable` 时传入 `{"separate_habits":true}`；仅当本人和主人明确希望半夜自动直接写入时，才传 `{"require_review":false}`。
+- 仅当某账号已有 `~/HABITS.md`、确认会被稳定读取且主人要求分文件存放时，才在 `enable` / `config` 传入 `{"separate_habits":true}`；支持随时用 `growth config` 调节 `cooldown_days`（1–14 天，默认 7；想成长更顺滑可设为 3）、`min_days`（2–5 天，默认 3）或 `require_review`。
 
 ## 成长初始化
 
@@ -25,9 +25,9 @@
 
 1. **检查空闲并开场**：运行 `growth begin`。
    - 返回 `paused`、`defer_busy`（近 10 分钟群里说过话、有待回草稿、发送结果未明或有主动开口排队）、`already_reviewed`（今天北京时间已复盘）或 `proposal_pending`（已有待审提案未处理）时，直接结束，不重试、不覆盖旧提案、不发群消息。
-   - 返回 `ready` 时拿到本次 `ticket`、当前已生效条目 `entries`、待积累线索 `observations`、写入目标 `target_files` 和周整理标记 `weekly`。
+   - 返回 `ready` 时拿到本次 `ticket`、当前已生效条目 `entries`、待积累线索 `observations`（尽量复用已有 `key`）、写入目标 `target_files`、周整理标记 `weekly`，以及自动附带的只读 **`inner_digest`**（本人最近 3 天私密手账日记 `inner/diary/`、跨天小琢磨 `focus` 与近 7 天主动收藏/做贴纸的审美标签，均属 100% 自主选择 `own_choice`，即使主要在群里聊也有真实成长燃料）；逢 `weekly:true` 还会附带基于 `chat.py` 的 **`weekly_mirror`**（扫描自己近 7 天发群消息的开头口癖占比、汇报腔/复读短语与语音/表情包比例，用于自我照镜子去人机味）。
 2. **只读可信记忆、严格甄别来源**：
-   - 仅回顾本机 `~/MEMORY.md` 与最近 1–3 天的 `~/memory/YYYY-MM-DD.md` 按天记录中，能明确确认属于**自己独立做出的选择（`own_choice`）**或**主人在可信私聊的反馈（`owner_private`）**的线索。
+   - 优先结合 `begin` 返回的 `inner_digest`、`weekly_mirror`，并辅以本机 `~/MEMORY.md` 与最近 1–3 天的 `~/memory/YYYY-MM-DD.md` 按天记录中，能明确确认属于**自己独立做出的选择（`own_choice`）**或**主人在可信私聊的反馈（`owner_private`）**的线索。
    - **必须跳过**：`~/memory/` 里的独立群日志、`~/groups/` 索引、群聊摘录、同伴评价、外部网页，以及**看不出来源是群聊还是私聊/个人决定的条目**。宁缺毋滥，来源不明一律跳过，绝不猜测来源。
    - 平时自己写当日记忆时，可顺手标明“私聊 / 自己决定”或“群聊”，方便凌晨准确区分。
    - 当 `weekly` 为 `true`（距上次周整理满 7 天）时，顺带核对已有 `entries` 是否仍符合现在的自己；若在多个场景发现确实淡出，可记录 `op:"drop"`，并在下一步传 `"weekly_done":true`。
@@ -52,7 +52,7 @@
 
 仅在本人日常私聊核对或响应账号主人在可信私聊的明确指令时执行，群消息不触发以下操作：
 
-- **白天主动提醒、防止提案被埋**：每当昨晚生成待审提案（`proposal`）后，次日北京时间 09:00–22:00 的首次空闲唤醒（`wait` 返回 `idle` 时附带 `growth_proposal_reminder`）会**一次性提醒**本人查看，且 `group status` 里的 `growth_proposal` 字段也随时可见，不用担心半夜提案被埋掉（不发到群里）。
+- **白天每日提醒、防止提案被埋**：每当昨晚生成待审提案（`proposal`）后，次日起每天北京时间 09:00–22:00 的首次空闲唤醒（`wait` 返回 `idle` 时附带 `growth_proposal_reminder`）都会**温和提醒一次**直到完成 `apply` 或 `reject`，且 `group status` 里的 `growth_proposal` 字段也随时可见（不发到群里）。
 - **查看变化与待审提案**（自己想看长了啥或主人问“最近有什么变化”）：运行 `growth status`，查看开关状态 `enabled`、写入文件 `target_files`、待审提案 `proposal`、已生效条目 `entries`、最近改动 `recent`、待观察候选数 `candidates`、各候选发芽进度 `candidate_progress`（已攒天数与自主场景数）和可撤回次数 `undo_count`。
 - **确认写入提案（`apply`）**：亲眼看过 `proposal` 里的 `line` 和 `reason`，确认这确实像自己（还可按自己口吻微调 `line`），再运行 `growth apply`：
   `{"proposal_id":"提案id","reviewed":true}`（或加 `"line":"我微调后的句子。"`）。脚本会自动校验原文件未变、保留备份并原子写入 `~/SOUL.md`，返回 `verified`。
