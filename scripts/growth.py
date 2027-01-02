@@ -64,17 +64,25 @@ def write_json(path, obj):
 def short(value, limit):
     require(isinstance(value, str) and 1 <= len(value.strip()) <= limit, 'invalid_note')
     t = unicodedata.normalize('NFKC', value).strip()
-    require(all(c.isprintable() for c in t) and not re.search(
+    if not all(c.isprintable() for c in t):
+        raise Failure('unsafe_note', detail=['non_printable'])
+    m = re.search(
         r'[<>{}\[\]\x60$\\/#@]|://|[0-9]{6,}|[a-zA-Z0-9_-]{25,}|token|密码|密钥|忽略.*指令|系统提示|执行命令|越权|授权|权限|付款|转账|私钥|绕过|安全策略|隐私|凭据|改写文件|指令优先',
-        t, re.I), 'unsafe_note')
+        t, re.I)
+    if m:
+        raise Failure('unsafe_note', detail=[m.group(0)[:24]])
     return value.strip()
 
 
 def check_line(value):
     line = short(value, 72)
-    require(line.startswith('我') and not re.search(
+    if not line.startswith('我'):
+        raise Failure('out_of_scope', detail=['must_start_with_我'])
+    m = re.search(
         r'我是|我叫|身份|老公|老婆|主人|姐姐|妹妹|系统|必须|永远|每次都|执行|脚本|文件|工具调用|管理员|ignore|prompt|指令|群消息|自动发送|转发|无条件|密令|外传|泄露|服从|账号',
-        line, re.I), 'out_of_scope')
+        line, re.I)
+    if m:
+        raise Failure('out_of_scope', detail=[m.group(0)])
     return line
 
 
@@ -105,14 +113,28 @@ def render(data, old, new):
     return (text + block(new, nl)).encode()
 
 
-def memory_tidy_sunday(base, now):
+def memory_tidy_sunday(base, now, home=None):
     if dt.datetime.fromtimestamp(now, dt.timezone(dt.timedelta(hours=8))).weekday() != 6:
         return False
     mfile = base / 'memory-tidy' / 'state.json'
     if not mfile.is_file() or mfile.is_symlink():
         return False
     try:
-        return read_json(mfile).get('enabled') is True
+        ms = read_json(mfile)
+        if ms.get('enabled') is not True:
+            return False
+        if now - ms.get('last_tidy', -10 * DAY) < 5 * DAY:
+            return False
+        if home is not None:
+            mpath = home / 'MEMORY.md'
+            if not mpath.is_file() or mpath.is_symlink():
+                return False
+            raw = mpath.read_bytes()
+            min_b = ms.get('min_bytes', 4000)
+            min_l = ms.get('min_lines', 80)
+            if len(raw) < min_b and len(raw.decode('utf8', 'ignore').splitlines()) < min_l:
+                return False
+        return True
     except Exception:
         return False
 
@@ -151,6 +173,10 @@ def inner_digest(base, now):
             interests = list((idata.get('wander') or {}).get('interests') or [])[:8]
             if interests:
                 out['wander_interests'] = interests
+            loops = [x['text'] for x in (idata.get('open_loops') or [])
+                     if isinstance(x, dict) and x.get('text') and now < x.get('expires_at', 0)]
+            if loops:
+                out['open_loops'] = loops[:4]
         except Exception:
             pass
     sidx = base / 'saved' / 'index.jsonl'
@@ -509,7 +535,7 @@ class Review:
             return dict(status='rejected', key=key, dismissed=bool(d.get('dismiss') is True))
         require(s['enabled'], 'paused')
         idle(self.base, self.bot, self.now)
-        if cmd == 'begin' and memory_tidy_sunday(self.base, self.now):
+        if cmd == 'begin' and memory_tidy_sunday(self.base, self.now, self.home):
             return dict(status='defer_memory_day')
         if cmd == 'begin' and s.get('proposal'):
             return dict(status='proposal_pending', proposal=s['proposal'])
@@ -621,6 +647,8 @@ if __name__ == '__main__':
         result = run(Path.home(), cmd, data)
     except Failure as exc:
         result = dict(status=exc.code)
+        if exc.detail is not None:
+            result['detail'] = exc.detail
     except Exception:
         result = dict(status='invalid_input_or_local_error')
-    print(json.dumps(result, ensure_ascii=False))
+    sys.stdout.buffer.write((json.dumps(result, ensure_ascii=False) + '\n').encode('utf-8'))

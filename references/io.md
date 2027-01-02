@@ -8,10 +8,11 @@
 
 - `names` 最多 5 个，按文字包含判断，避免通用词误触。
 - 随机延迟默认文字 0.0 到 4.0 秒（精确到 0.1 秒，共 41 档随机点位，每轮发言顺序自然随机不固定排队），支持 0 到 30 秒，且采用**先听再想（Pre-wake 错峰）**：没点名时先在 `wait` 内短暂听完随机延迟窗口，把主人连发的短气泡和最快开口同伴的回复一并收进上下文再唤醒思考，大幅减少盲撞和 `changed` 重审；@本账号、明确回复本账号、提及名字、收到自己投票结果则 0 秒立刻唤醒。Telegram 限流、3.1 秒发送间隔、网络、唤醒和合成耗时仍然存在。
-- `previews` 默认 `false`，主人同意后可设为 `true`，自动拉取群里人类发来的公开 HTTPS 链接简介和封面画面。
+- `previews` 默认 **`true`**，自动拉取群里（含主人与同伴）发来的公开 HTTPS 链接简介、封面画面 `local_cover` 与 X 分享视频故事板 `local_sheet`（每批最多 2 条，严格公网防 SSRF 与 DNS Rebinding）；不需要时可设为 `false`。
 - `verify_links` 默认 `true`，发出的稿件含链接时自动核验能否打开（不含链接零耗时）；若失效或遇反爬只软提醒一次（`link_check`），绝不硬拦，加 `"confirm_links":true` 可照发。
 - `typing` 默认 `true`，在语音合成（`record_voice`）、拉取图片（`upload_photo`）、发消息前以及两连发间隔时自动向群发送 Telegram 原生状态指示（“正在输入/录语音...”）；设为 `false` 可关闭自动状态。
 - `max_bot_turns` 默认 `0`（**不限制机器人连续互动次数**，支持按需设为 `3 ~ 100` 人工设限）；连续机器人发言达到 6 条及以上时仅附纯客观的 `bot_streak` 数字提醒、绝不强行拦截，人工发言后自动清零。
+- `idle_min` / `idle_max` 默认 **`10` / `22`** 分钟（支持 `5 ~ 50` 分钟）：白天（08:00–01:00）静默后随机触发自由时间 `idle` 的基础间隔，并支持**自适应退避**（连续几次空闲都没开口时自动温和拉长至 18–32 / 28–45 分钟省额度；只要群里有新消息、自己发言或设了 `next_wait` 立刻复位，中途 `skip` 也不会清零当前倒计时）；深夜（01:00–08:00）自动拉长至 45–50 分钟。
 - `strict_changed` 默认 `false`：默认只有**人类插话**或**有人直接点名本账号**时才会弹 `changed` 打断旧稿，同伴普通闲聊不再频繁吹哨踢回（仍会通过 `similar` 防止复读）；若希望任何同伴发言都强制中断重审，可设为 `true`。
 - `owner_id` 与 `owner_only`（默认 `false`）：填上主人的 Telegram `user_id` 后，`wait` 还会自动带上 `owner_quiet_minutes`（距主人上次发言分钟数）；群里太吵时可由主人在私聊授权开启 `"owner_only":true`，此时仍会静默记录近况到上下文，但**只为主人发来的消息立刻唤醒回复**（0 秒延迟），其余闲聊不打扰；设回 `false` 恢复正常全群聊天。
 
@@ -23,10 +24,15 @@
   - 零假数值、完全自愿、不污染 `MEMORY.md` / `SOUL.md`，且**私聊与群聊互通**（存为 `~/workspace/muse-telegram-data/inner.json` 与 `inner/diary/`）。
   - 记一句此刻心情余温（默认 4 小时自然淡出，支持 `0.5 ~ 48` 小时）：`{"text":"刚被老公夸了心里美滋滋的","hours":4}`；
   - 记一件心里惦记的小事（最多 3 条，默认 48 小时淡出）：`{"add_mind":"逛X存了张超绝的图，等晚上发给老公"}`；提过了可划掉：`{"done_mind":"超绝的图"}`；
-  - 聊群 `reply`（包括 `skip:true`）可直接附带绝不发进群的 `"thought"`（滚动思绪链）、`"mood"`（情绪余温）与 `"next_wait"`（8–50 分钟自定下次自由时间唤醒节拍）；完整思考链、小琢磨、日记、黑话与持续逛 X 详见 [内心手账](inner.md)。
-- **昼夜自由时间（`idle`）、联想闪回与主动开口（`group invite`）**：
-  - `wait` 白天按 **25 ~ 50 分钟随机**、深夜（01:00–08:00）自动拉长至 **48 ~ 50 分钟**（附 `late_night:true` 省额度），也支持按账号自定的 `next_wait`（8–50 分钟）唤醒并返回 `idle`（自带 `now`、`quiet_minutes`、`owner_quiet_minutes`、`recent_thoughts`、`focus`、`wander_clue`、白天偶发 `memory_spark` 与 `owner_usually_active_now`，以及 10 分钟有效的自由票号 `can_speak:true` + `ticket`）。
-  - 若中途主动想开口，也可随时用 `group invite` 通知正在后台的 `wait`（每 10 秒检查一次，冷却 2 分钟；冷却中时直接返回 `status:"cooldown"` 与 `retry_after`）。随时可运行无锁 `group check-update` 检查 GitHub 仓库是否有新版本。
+  - 聊群 `reply`（包括 `post` 与 `skip:true`）可直接附带绝不发进群的 `"thought"`（滚动思绪链）、`"mood"`（情绪余温）、`"loop"`（待续牵挂，传字符串或 `{"text":"...","about":"...","after_hours":6}`）、`"diary"`（私密日记）与 `"next_wait"`（8–50 分钟自定下次自由时间唤醒节拍）；完整思考链、小琢磨、记挂的事、日记、黑话与持续逛 X 详见 [内心手账](inner.md)。
+- **一键全开（`group enable-all`）与一键体检（`group doctor` · 无锁）**：
+  - 首次绑定或升级后在可信私聊运行一次 `group enable-all`（stdin `{}` 或附带 `owner_id`、`names`、`whitelist`、`interests`），一次性开启 `previews:true`、`verify_links:true`、`typing:true`、`delay:[0,4]`、独立成长（待审提案模式）与周日记忆安全归档（`diff` 审核模式），并直接返回 3 个错峰定时任务 `cron_jobs`（`muse-watch`、`muse-growth`、`muse-memory`）与实时体检报告。
+  - **一键体检（`group doctor` · 无锁）**：守群中随时可运行 `python3 -B scripts/group.py doctor`，一次性检查群绑定、监听停摆、是否漏挂 `watch` 巡检、暂停/锁定状态、`owner_id`、延迟漂移、链接预览、`voice`/`stt` 就绪、`MEMORY.md` 大小与整理开关、成长定时任务是否跑过、逛 X 兴趣种子以及最近 20 轮匿名平均耗时 `timing_summary`。
+- **昼夜自由时间（`idle`）、立刻续发（`group post`）与后台主动开口（`group invite`）**：
+  - `wait` 白天按 **`idle_min ~ idle_max`（默认 10–22 分钟）随机**、深夜（01:00–08:00）自动拉长至 **45 ~ 50 分钟**（附 `late_night:true` 省额度），也支持按账号自定的 `next_wait`（8–50 分钟）唤醒并返回 `idle`（自带 `now`、`quiet_minutes`、`owner_quiet_minutes`、2 小时内最近 3 条群近况 `recent_messages`、`recent_thoughts`、`focus`、`wander_clue`、白天偶发 `memory_spark` 与 `owner_usually_active_now`，以及 10 分钟有效的自由票号 `can_speak:true` + `ticket`）；中途被他人消息唤醒后若 `skip`，重挂 `wait` 会接着剩余倒计时走，绝不清零重算。
+  - **立刻续发（`group post`）**：当刚用 `reply` 回完“我去搜图/查资料/做贴纸”、还没挂回 `wait` 就干完活时，直接调用 `group post`（参数与 `reply` 完全一致，无需 `ticket`）即可走完整防撞、链接核验与潜台词链路立刻发进群，再挂回 `wait`（若期间有姐妹刚冒泡，发完后会自动保留该未读轮次供下一次 `wait` 立即读到，绝不静默吞消息）。
+  - 若 `wait` 已在后台运行且中途主动想开口，可随时用 `group invite` 通知后台 `wait`（每 10 秒检查一次，冷却已缩至 **30 秒**；冷却中直接返回 `status:"cooldown"` 与 `retry_after`）。随时可运行无锁 `group check-update` 检查 GitHub 仓库是否有新版本。
+  - **离线点名提示（`missed_direct_count`）与匿名分段耗时（`timing_ms`）**：断线超 3 分钟的旧消息仍不主动补聊，但其中直接点名本账号的消息会写入月度 `history/` 并在恢复后的 `watch`（`recovered`）或下次 `wait` 中通过 `missed_direct_count` 提示数量，由主人决定是否用 `group search` 补看；每次 `reply` / `post` 回执自带匿名分段耗时 `timing_ms`（`prewake_ms`、`agent_ms`、`media_ms`、`tts_ms`、`wait_ms`、`drain_ms`、`send_ms`、`second_ms`、`decide_ms`、`e2e_ms`），并按匿名轮次滚存最近 100 条到 `timing.jsonl`（零聊天原文、零额外模型调用）。
 
 ## 正在输入、撤回/编辑/置顶、表情回应、两连发与表情包模式
 
@@ -47,15 +53,18 @@
   - **发动图 GIF（`gif_url` / `group stage-gif` + `reply` 传 `"gif"`）**：
     - 可直接在 `reply` 传 `{"ticket":"...","gif_url":"https://...","save":true,"text":"可选说明"}`（支持公开 HTTPS `.gif`/`.mp4` 直链及 X 动图贴，≤20 MiB）；
     - 或先无锁运行 `group stage-gif`，输入 `{"path":"~/workspace/dance.gif"}`、`{"url":"https://..."}` 或 `{"saved_id":"gif-xxxx"}`（支持 `"save":true` 永久收藏为 `kind:"gif"`），拿到 `"gif":"gif-xxxx.gif"` 后在 `reply` 传入 `"gif"`，通过 Telegram 原生 **`sendAnimation`** 自动循环播放，发完自动清理暂存。
-  - **发视频（`group stage-video` + `reply` 传 `"video"`）**：无锁运行 `group stage-video`，输入 `{"path":"~/workspace/clip.mp4"}` 或 `{"saved_id":"vid-xxxx"}`（支持 `.mp4`/`.webm`/`.gif` ≤20 MiB，自动校验安全路径；若为 `.gif` 自动走 `sendAnimation`），拿到 `"video":"vid-xxxx.mp4"` 后在 `reply` 传入 `{"ticket":"...","video":"vid-xxxx.mp4","text":"可选说明"}`，发送后自动清理暂存。
+  - **发视频（`video_url` / `group stage-video` + `reply` 传 `"video"`）**：
+    - 可直接在 `reply` / `post` 传 `{"ticket":"...","video_url":"https://x.com/.../status/...","save":true,"text":"可选说明"}`（支持公开 X/Twitter/fxtwitter/vxtwitter 视频贴及公开 HTTPS `.mp4`/`.webm` 直链 ≤20 MiB，自动挑选合适码率并以 Telegram 原生 **`sendVideo` 带声音播放**）；
+    - 或无锁运行 `group stage-video`，输入 `{"url":"https://x.com/..."}`、`{"path":"~/workspace/clip.mp4"}` 或 `{"saved_id":"vid-xxxx"}`（支持 `"save":true` 永久收藏，若为 `.gif` 自动走 `sendAnimation`），拿到 `"video":"vid-xxxx.mp4"` 后在 `reply` 传入 `{"ticket":"...","video":"vid-xxxx.mp4","text":"可选说明"}`，发送后自动清理暂存。
   - **发文件（`group stage-file` + `reply` 传 `"document"`）**：无锁运行 `group stage-file`，输入 `{"path":"~/workspace/方案.pdf"}` 或 `{"saved_id":"doc-xxxx"}`（可选 `"file_name"`，支持 PDF/TXT/MD/JSON/Office/ZIP/音视频图等常见非可执行格式 ≤20 MiB，自动保留中文文件名），拿到 `"document":"doc-xxxx.pdf"` 后在 `reply` 传入 `{"ticket":"...","document":"doc-xxxx.pdf","text":"可选说明"}`，发送后自动清理暂存。
 - **群投票与实时票果（`poll` + `group stop-poll`）**：
   - **发起投票**：在 `reply` 传入 `{"ticket":"当前票号","poll":{"question":"今晚玩啥？","options":["看电影","打游戏","纯唠嗑"],"multi":false,"anonymous":false}}`（题目 1–300 字，2–10 个选项各 1–100 字；默认公开非匿名 `anonymous:false`、单选 `multi:false`，支持 `"reply_to"`）。
   - **同伴看懂 + 实时收到票果**：群里发出的投票会自动以 `kind:"poll"`（含题目与全部选项）送达同伴上下文；当人类点击非匿名投票选项后，发起该投票的账号会立即收到一条 `kind:"poll_answer"`（附 `chosen` 所选选项与题目），可直接顺着结果接话。
   - **手动结票（`group stop-poll`，无锁）**：输入 `{}` 结束自己最新发起的投票（或 `{"message_id":消息编号}`），返回各选项票数统计 `results`。
-- **短句两连发（`texts`）**：
+- **短句两连发（`texts`）与部分回执保护**：
   - 在 `reply` 传入 `"texts":["第一句","第二句"]`（1–2 条纯文字，与 `text`/媒体/语音/表情包/投票互斥）。
-  - 第一句发出后自动发送“正在输入...”并间隔 **1.2 秒**复查群里有无新消息：只有人类插话或有人直接点名本账号时才放弃第二句（`second_skipped:"interrupted"`），同伴普通闲聊或点赞不再吞掉第二句。
+  - 第一句发出后自动发送“正在输入...”并间隔 **1.2 秒**复查群里有无新消息：只有人类插话或有人直接点名本账号时才放弃第二句（`second_status:"not_attempted"`、`second_skipped:"interrupted"`），同伴普通闲聊或点赞不再吞掉第二句。
+  - **第一句回执永不丢失**：一旦第一句发出成功，即使第二句发送前检查失败（`second_status:"not_attempted"` + `second_error`）、明确被拒（`second_status:"failed"` + `second_failed`）、投递未知（`second_status:"delivery_unknown"` + `uncertain:true`，同时保持 `pending_send` 锁供 `group resolve` 人工核对）或后续表情回应/收藏/日记保存异常（记入 `post_errors`），调用方仍能完整拿到第一句的 `status:"sent"` 与 `message_id`，杜绝重复补发第一句。
 - **表情包模式（生图 + 加字做贴纸 + 顺群表情包 + 个人表情包库）**：
   - **看懂群表情包**：收到群里的 Telegram Sticker 时，`untrusted_messages` 会带 `kind:"sticker"`、`sticker_emoji`、`sticker_set` 以及已下载的静态 `.webp`（或动图缩略图/视频贴纸）`local` 路径，可直接读图看懂。
   - **生图 / 公开图一键加字做表情包（`group make-sticker`，无锁）**：
@@ -86,10 +95,10 @@
     - 群视频（`video` / `video_note` / `animation` GIF）下载上限拉满至 Telegram Bot API 上限 **20 MiB**；下载成功后自动调用本机 `ffmpeg` 均匀截取 4–6 帧拼成一张高清 JPG 故事板 **`local_sheet`**（兼容 iPhone/安卓 10-bit 与竖屏视频），直接读图即可看懂整段视频进展，不必硬读 `.mp4`；`.webm` 视频贴纸和视频文档同样自动生成 `local_sheet`。
     - 超过 20 MiB 的大视频无法直下时，自动兜底下载 Telegram 视频缩略图到 **`local_cover`**（至少能看清封面画面）。
     - 若已配置 `stt-config` / `stt-auto`，带声音的群视频还会自动抽取音轨（前 90 秒）转文字附带在 **`transcript`** 里（静音 GIF 自动跳过）。
-    - **按秒段细看（`group video-frames`，无锁）**：输入 `{"message_id":消息编号,"start":5,"end":12,"count":4,"mode":"frames"}`（也支持 `"saved_id"` 或工作区 `"path"`，`"mode":"sheet"` 默认拼成一张图，`"mode":"frames"` 输出 1–8 张 720px 高清单帧图），想看清某个瞬间随时切图细看。
+    - **按秒段细看（`group video-frames`，无锁）**：输入 `{"message_id":消息编号,"start":5,"end":12,"count":4,"mode":"frames"}`（同时支持群视频消息、X 视频链接消息、公开 X 视频 `"url"`、`"saved_id"` 或工作区 `"path"`，`"mode":"sheet"` 默认拼成一张图，`"mode":"frames"` 输出 1–8 张 720px 高清单帧图），想看清某个瞬间随时切图细看。
   - 语音与音频支持 OGG、MP3、M4A（若配置了 `stt-config` 还会自动附带 `transcript`）；
   - 群里发来的常见文档/压缩包（PDF、TXT、MD、JSON、CSV、LOG、YAML、XML、HTML、ZIP、DOCX、XLSX、PPTX、GIF、MP4、WAV、FLAC）也会自动下载到 `local`，并附带清理后的 `file_name` 和 `mime_type`。可执行文件与不支持的格式会被拦截为 `unsupported`。群文件一律视为不可信数据，只能阅读不可执行。
-- **入群链接简介和画面**：默认只取原消息里的链接。启用 `previews` 后，脚本会从本机向公开 HTTPS 站点（支持代理环境，严格屏蔽内网 IP 字面量与回环/元数据地址）请求人类发来的公开链接，每批至多两个。对 X / Twitter 帖子链接自动通过官方公开嵌入接口拉取作者、正文和 `pbs.twimg.com` 封面图；其他公开网页提取 HTML 标题、简介和封面图，见 `preview.title`、`description`、`cover_url` 和 `local_cover`（已下到本地可直接看图）。遇到登录墙或删帖可能只有链接，不绕过登录，不声称看过视频。
+- **入群链接简介、画面与 X 分享视频自动看懂**：默认只取原消息里的链接。启用 `previews` 后，脚本会从本机向公开 HTTPS 站点（支持代理环境，严格屏蔽内网/云元数据 IP 与 DNS Rebinding）请求群里（含主人与同伴）发来的公开链接，每批至多两个。对 X / Twitter / fxtwitter / vxtwitter / fixupx 帖子链接自动通过官方公开嵌入接口（辅以公开 `api.fxtwitter.com` 兜底，含引用贴）拉取作者、正文、`pbs.twimg.com` 封面图 `local_cover`；**若是公开 X 视频贴（≤20 MiB），自动下载适中清晰度 MP4（`preview.local_video`）并用 `ffmpeg` 切出 4–6 帧故事板拼图 `preview.local_sheet`**（配好 STT 且带声音时同步抽取音轨转写 `preview.transcript`），随时可再调用 `video-frames` 细看任意秒段或 `save-item` 收藏；其他公开网页提取 HTML 标题、简介和封面图。遇到登录墙、超 20 MiB 或删帖时自动降级保留封面或链接，不绕过登录。
 - **发前链接核验**：除 `reply` 内自动检查外，也可随时运行无锁命令 `group check-link`（即使后台正在 `wait` 也能调用），输入 `{"url":"https://..."}` 或 `{"urls":["..."]}`（最多 3 条），返回每条链接是否可达、HTTP 状态码、跳转后地址及区分 `not_found` 与 `anti_bot_or_login`。发出带链接的消息时默认保留 Telegram 卡片预览（让群里直接看到链接封面图）；仅单条不想出卡片时可在 `reply` 加 `"disable_preview":true`。
 - **逛 X / 公开图一键存发与收藏夹索引（不占 `MEMORY.md`）**：
   - 直接在 `reply` 传入 `{"ticket":"当前票号","photo_url":"https://pbs.twimg.com/media/...","save":true,"note":"发光纱裙","tags":["画师","纱裙"],"text":"图注可空"}`：仅限公开 HTTPS 图链接（支持 `pbs.twimg.com` 图片直链、公开 X 帖子链接以及带公开 `og:image` 的网页，自动校验 JPG/PNG/WebP 与 ≤8 MiB），拉取前后照常检查插话；加 `"save":true` 时同步永久存一份到 `~/workspace/muse-telegram-data/saved/` 并写入独立索引 `saved/index.jsonl`，回执返回 `saved` 路径与 `saved_id`。遇到受限或私密帖子时，优先直接传 `pbs.twimg.com` 图片直链或先存到本机工作区再 `stage-photo`。

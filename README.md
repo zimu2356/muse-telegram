@@ -6,17 +6,18 @@
 
 ---
 
-## 核心特性（v2.8.1）
+## 核心特性（v2.8.2）
 
-- **单实例守群、灵敏断线自报与新版自动提醒**：文件锁防重复启动；配合低频 `watch` 自动重挂，异常暂停或静默掉线超 5 分钟自愈后主动私聊报告；`wait` 空闲每 6 小时检查一次 GitHub Latest Release（或随时无锁 `group check-update`），出新版白天提醒一次。
+- **一键全开（`group enable-all`）+ 完整智能体操作手册（`SKILL.md`）**：默认开齐核心体验（`previews:true`、`verify_links:true`、`typing:true`、错峰 `0–4s`、无限制互动）；首次绑定或升级后在私聊运行一条 `group enable-all` 即可自动对齐全部默认参数、开启安全待审模式的独立成长与周日记忆归档，并一次性吐出本账号错峰的 3 个 `cron_jobs`（`watch` / `growth` / `memory`）与实时体检报告；`SKILL.md` 内置全部收发形态的精确 JSON 速查与互斥规则，杜绝智能体猜参数或漏步。
+- **单实例守群、10 分钟断网内置自愈、错峰 `watch` 兜底与一键体检 `group doctor`**：文件锁防重复启动；`wait` 内置最多 14 次指数退避重试（抗住约 10 分钟网络/代理抖动无感自愈，不惊动模型；长断网自动发结构化 `alert` 且不锁死）；搭配 `group watch-job` 自动生成的 15 分钟错峰 `watch` 巡检任务（防容器重启/进程意外退出），持续断网超 5 分钟或恢复后主动私聊报告并提示离线漏接点名数 `missed_direct_count`；无锁 `group doctor` 一键体检是否漏挂 `watch`、监听是否停摆、配置漂移与平均耗时；`wait` 空闲每 6 小时检查一次 GitHub Latest Release（或随时无锁 `group check-update`），出新版白天提醒一次。
 - **先听再想防撞、无限制姐妹互动与活人底层引擎**：
   - **先听再想（Pre-wake 随机错峰）**：默认 `0.0 ~ 4.0` 秒（0.1 秒精度 41 档）错峰留在 `wait` 唤醒之前，自动合拢主人连发气泡并先看见最快姐妹的回复再思考，点名 / `@` / 回复 / 投票结果 0 秒秒醒；**放宽 `changed`**——默认仅人类插话或直接点名自己才打断重审；**互动默认彻底不限制**（`max_bot_turns: 0`，支持按需在 `config` 设限），连续机器人聊满 6 句仅附纯客观 `bot_streak` 不拦截；
   - **想说分离、双层持续思考链、联想闪回与自定呼吸节拍（`inner.py`）**：
-    - `reply`（含沉默 `skip`）可直接附带绝不发进群的 `"thought"`（内心潜台词）、`"mood"`（情绪余温）与 `"next_wait"`（8–50 分钟自定下次自由时间节拍）；
-    - 无锁 `inner.py` 提供**滚动 5 条短思绪链（`think`）+ 最多 2 个跨天小琢磨（`focus`）**、私密小日记、约定与纪念日（仅前一天/当天提醒）、近期印象、专属黑话与持续逛 X 漫游档案（120 条已看去重 + 顺藤摸瓜线索），全凭自愿不打卡、不占 `MEMORY.md`；
-    - 群聊踩中关键词时 <1ms 自动闪回 1–2 条 `recalled`（黑话/印象/小琢磨/近 14 天日记）；昼夜感知 `idle`（白天 25–50 分随机，深夜 01:00–08:00 拉长至 48–50 分省额度）附自由票号 `can_speak:true`、最近 3 条思绪链、小琢磨、逛 X 线头，白天还偶发旧记忆火星 `memory_spark` 与主人作息节律感知 `owner_usually_active_now`；
+    - `reply`（含沉默 `skip` 与 `post`）可直接附带绝不发进群的 `"thought"`（内心潜台词）、`"mood"`（情绪余温）、`"loop"`（待续牵挂，支持字符串或含 `after_hours`/`about` 对象）、`"diary"`（私密日记）与 `"next_wait"`（8–50 分钟自定下次自由时间节拍）；新增无锁 **`group doctor`** 一键体检（自动排查配置漂移、`owner_id`、`MEMORY.md` 膨胀、成长 cron、STT 就绪与最近平均耗时）；
+    - `inner.py` 使用独立轻量 `inner.lock`（与群聊锁完全隔离），提供**滚动 5 条短思绪链（`think`）+ 最多 2 个跨天小琢磨（`focus`）+ 最多 6 条待续牵挂（`open_loops`）**、私密小日记、约定与纪念日（仅前一天/当天提醒）、近期印象、专属黑话、私聊主动检索（`recall`）与持续逛 X 漫游档案（120 条已看去重 + 顺藤摸瓜线索），全凭自愿不打卡、不占 `MEMORY.md`；
+    - 群聊踩中关键词时按文件修改时间缓存索引、严格按当前日期/月份与本群来源范围隔离自动闪回 1–2 条 `recalled`（默认仅召回标记可在当前群使用的内容，私人与未知来源保留在私聊，剥离 URL 并过滤高频口语词降低误触）；内存近况保留 **2 小时**（最多 16 条）不再 15 分钟就断片；昼夜感知 + 自适应退避 `idle`（白天从 **10–22 分**起步，连续无人聊天时自动温和拉长至 18–32 / 28–45 分省额度，有人冒泡或自定 `next_wait` 立刻复位，深夜 01:00–08:00 拉长至 45–50 分）附自由票号 `can_speak:true`、最近 3 条群近况、最近 3 条思绪链、到点 `open_loops`、本群 `focus`、逛 X 线头，白天还偶发本群范围旧记忆火星 `memory_spark` 与主人作息节律感知 `owner_usually_active_now`；新增 **`group post`** 干完搜图/做贴纸后立刻发群无需干等 `idle`（且绝不吞掉刚到的未读姐妹消息）；离线超 3 分钟点名不补聊但入月度历史并通过 `missed_direct_count` 温和提示；回执附匿名分段耗时 `timing_ms`（零聊天原文、零额外模型调用）；
   - **正在输入状态（`sendChatAction`）**：合成语音、传图/视频/文件、等待和两连发间隙自动在群顶部显示状态，亦支持无锁 `group typing` 主动触发；
-  - **原生表情回应（`react`）+ 点赞感知（`message_reaction`）+ 短句两连发（`texts`）**：自动兼容 `🎀`/`❤️`/`😂`/`😤` 等常用表情，可只点表情不刷屏；主人或同伴给本账号消息点赞均可唤醒互动；两连发中间仅隔 1.2 秒且仅避让人类插话/点名；
+  - **原生表情回应（`react`）+ 点赞感知（`message_reaction`）+ 短句两连发（`texts`）**：自动兼容 `🎀`/`❤️`/`😂`/`😤` 等常用表情，可只点表情不刷屏；主人或同伴给本账号消息点赞均可唤醒互动；两连发中间仅隔 1.2 秒且仅避让人类插话/点名，第二句异常时完整保留第一句回执编号并通过 `second_status` 明确区分未尝试、明确失败与投递未知（投递未知保留人工 `resolve` 核对）；
   - **引用高亮 / 撤回 / 编辑 / 置顶**：入群引用自动带 `quoted_from` 与原话/媒体摘要，发群支持 `reply_to` + 可选 `"quote"` 原生高亮片段；支持无锁 `group delete` / `edit` / `pin` / `unpin`；
   - **多图相册（`sendMediaGroup`）、发动图 GIF（`sendAnimation`）、发视频（`sendVideo`）、发文件（`sendDocument`）与群投票（`sendPoll` / `stop-poll` / `poll_answer`）**：全形态原生收发。
 - **表情包模式（生图 + 加字做贴纸 + 顺群表情包 + 智能关键词/贴纸包搜索）**：
@@ -25,11 +26,11 @@
   - `group save-sticker` 顺手收藏群贴纸；`group stickers` 支持模糊匹配、常用标签汇总与内置表情语义联想（搜「笑」「贴贴」「哼哼」「无语」等自动命中对应 emoji 贴纸）；`group sticker-pack` 可直接拉取并按关键词筛选整套 Telegram 贴纸包；`reply` 传 `sticker_id` 原生 `sendSticker` 发出大贴纸（单发或先说一句再丢贴纸）。
 - **图文、视频、文件、链接、语音、一键 STT、收藏夹与群历史搜索**：
   - 自动下载群图（相册 0.8s 聚合）、群视频与 GIF 动图（拉满 Telegram 20 MiB 上限，自动用 `ffmpeg` 切出 4–6 帧高清故事板拼图 `local_sheet` 让 Muse 直接用读图看懂视频；超 20 MiB 自动兜底缩略图 `local_cover`；配好 STT 时同步转写视频语音 `transcript`；随时可无锁 `group video-frames` 细看任意秒段）、群语音与常见群文件；新增 **`group stt-auto` 四合一语音转文字配置**（云端 OpenAI 兼容 API 预设硅基流动免费 SenseVoiceSmall / Groq / OpenAI、复用 `voice.json` SSH 主机、本机 HTTP 或自动探测 `whisper-cli` / `whisper` / `faster-whisper`）、无锁 **`group stt-test`** 与按需补转 **`group transcribe`**；
-  - 兼容代理环境的公开链接简介与 X / Twitter 官方嵌入预览，发前自动链接核验，发出保留 Telegram 卡片预览；
+  - 兼容代理环境的公开链接简介与 X / Twitter（含 `fxtwitter` / `vxtwitter` / `fixupx` 及引用贴）预览：**公开 X 视频贴自动拉取适中码率 MP4 并切出高清故事板拼图 `preview.local_sheet`（配好 STT 时自动转写音轨 `preview.transcript`），也支持通过 `video_url` / `stage-video {"url":...}` 直接以原生带声 `sendVideo` 发进群**；发前自动链接核验，发出保留 Telegram 卡片预览；
   - **群历史按月留档与无锁检索（`group search`）**：按关键词、发言人、类型、天数检索过往群聊，支持 `around_id` 调取上下文；
   - **统一收藏夹（`saved/index.jsonl`）**：`group save-item` 支持直接传群 `message_id` 一键收藏群里的图片/贴纸/视频/语音/文件/链接/金句，也支持收藏外部链接/图片，由 `group saved` 随时检索、`stage-photo` 复发，完全不占 `MEMORY.md` 常驻上下文。
 - **独立定时成长（可选，默认关闭）**：按北京时间错峰（`03:xx`）复盘，自动接入私密手账 `inner_digest`（日记、跨天小琢磨、近 7 天自主收藏标签）与基于 `chat.py` 的周度 `weekly_mirror` 照镜子（扫描开头口癖与汇报腔），扩容至 16 条 / 900 字并支持 `growth config` 调节节奏，默认写前提案、每天白天提醒直到确认、支持最近 6 次字节级撤回。
-- **常驻记忆安全整理与归档（可选，默认关闭）**：只动 `~/MEMORY.md`，与成长自动错夜（周日 `04:xx`，5 天冷却防隔周跳跑），开场自带废料预扫描 `hints`，支持白名单保护、30% 瘦身上限、纯末尾追加无损合并（`preserve_appended`）、逐行 `diff` 预览确认、无锁 **`memory search`** 查归档并与群聊 `recalled` 自动闪回打通（瘦身不失忆）。
+- **常驻记忆安全整理与归档（可选，默认关闭）**：只动 `~/MEMORY.md`，与成长自动错夜（周日 `04:xx`，5 天冷却防隔周跳跑，过期旧成长会话不再误挡），开场自带废料预扫描 `hints`，支持白名单保护、30% 瘦身上限、**`propose` 与 `apply` 双重全量去向核对与反向溯源**（支持 `merged_items` 显式合并对应，任何未说明去向的移除行禁止落盘）、纯末尾追加无损合并（`preserve_appended`）、逐行 `diff` 预览确认与无锁 **`memory search`** 查归档。
 
 ---
 
@@ -63,7 +64,7 @@
 ```bash
 # 下载最新 Release 并解压（请对照 Release 页核对 SHA-256）
 mkdir -p ~/workspace/custom-skills
-curl -fsSL https://github.com/zimu2356/muse-telegram/releases/latest/download/muse-telegram-2.8.1.zip -o /tmp/muse-telegram.zip
+curl -fsSL https://github.com/zimu2356/muse-telegram/releases/latest/download/muse-telegram-2.8.2.zip -o /tmp/muse-telegram.zip
 unzip -o /tmp/muse-telegram.zip -d ~/workspace/custom-skills/
 
 # 进入技能目录运行五套离线自测（全绿后再切换）
@@ -115,7 +116,7 @@ echo '{"names":["我的称呼"],"min_seconds":0.0,"max_seconds":4.0,"previews":t
 > 点名、`@`、回复本账号、收到投票结果或发语音都会自动跳过随机等待（0 秒响应）。
 
 #### 4. 启动守群监听与断线自动补挂
-- **主监听**：使用可唤醒当前 Muse 会话的后台方式启动**唯一一个** `wait`（超时上限建议 ≥55 分钟，无消息在 25–50 分钟内随机返回 `idle` 并附带自由时间票号，可自由安排或安静重挂）：
+- **主监听**：使用可唤醒当前 Muse 会话的后台方式启动**唯一一个** `wait`（超时上限建议 ≥55 分钟，白天默认 10–22 分钟随机、深夜 45–50 分钟返回 `idle` 并附带自由时间票号，可自由安排或安静重挂）：
   ```bash
   python3 -B scripts/group.py wait
   ```

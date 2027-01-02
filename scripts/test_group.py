@@ -233,7 +233,8 @@ class Cases(unittest.TestCase):
         # Default max_bot_turns=0 (unlimited): 12 consecutive bot messages keep flowing and report bot_streak
         for i in range(12):
             self.api.receive('一起接龙'+str(i),bot=True)
-        v=self.g.wait(50)
+        with mock.patch('media.preview',return_value={'status':'public_metadata_only','title':'好歌'}):
+            v=self.g.wait(50)
         self.assertEqual(v['status'],'message')
         self.assertEqual(v['bot_streak'],12)
         self.assertEqual(self.g.decide(dict(ticket=v['ticket'],skip=True))['status'],'skipped')
@@ -524,7 +525,7 @@ class Cases(unittest.TestCase):
             self.assertEqual(pk['status'],'ok')
             self.assertEqual(pk['untrusted_messages'][-1]['text'],'姐姐刚说完的话')
             ver=run(self.root,'version',{})
-            self.assertEqual(ver['version'],'2.8.1')
+            self.assertEqual(ver['version'],'2.8.2')
             self.assertEqual(len(ver['build']),12)
         self.assertEqual(run(self.root,'status',{})['build'],ver['build'])
         # Manual pause -> watch stays quiet (inactive)
@@ -620,7 +621,8 @@ class Cases(unittest.TestCase):
                 injected['done']=True
                 self.api.receive('',photo=[dict(width=100,height=100,file_id='pic')],media_group_id='alb99')
         self.c.sleep=sleep_with_second
-        v=self.g.wait(50)
+        with mock.patch('media.preview',return_value={'status':'public_metadata_only','title':'好歌'}):
+            v=self.g.wait(50)
         self.assertEqual(v['status'],'message')
         self.assertEqual(len(v['new_ids']),2)
 
@@ -847,7 +849,8 @@ class Cases(unittest.TestCase):
         self.api.receive('',sticker=dict(file_id='CAACAgIAAxkBAAIBstatic1',file_size=100,emoji='😎',set_name='cool_pack'))
         self.api.receive('',sticker=dict(file_id='CAACAgIAAxkBAAIBanim001',file_size=200,emoji='🎉',
                                          is_animated=True,thumbnail=dict(file_id='stk_thumb',file_size=50)))
-        v=self.g.wait(50)
+        with mock.patch('media.preview',return_value={'status':'public_metadata_only','title':'好歌'}):
+            v=self.g.wait(50)
         rows=v['untrusted_messages']
         static_row=rows[-2]
         anim_row=rows[-1]
@@ -938,7 +941,8 @@ class Cases(unittest.TestCase):
                          **{'from':dict(id=502,is_bot=False,first_name='朋友')})
         self.api.receive('好歌 https://example.com/music',
                          **{'from':dict(id=501,is_bot=False,first_name='主人')})
-        v=self.g.wait(50)
+        with mock.patch('media.preview',return_value={'status':'public_metadata_only','title':'好歌'}):
+            v=self.g.wait(50)
         self.answer(v['ticket'],'我也想吃火锅')
         with exclusive(self.root):
             sv_pic=run(self.root,'save-item',{'message_id':2,'tags':['收藏图']})
@@ -1083,7 +1087,8 @@ class Cases(unittest.TestCase):
         # 1. Receive an incoming poll from another member
         self.api.receive('',poll=dict(id='ext_p1',question='中午吃啥',
                                       options=[dict(text='拉面'),dict(text='盖饭')],allows_multiple_answers=False))
-        v=self.g.wait(50)
+        with mock.patch('media.preview',return_value={'status':'public_metadata_only','title':'好歌'}):
+            v=self.g.wait(50)
         row=v['untrusted_messages'][-1]
         self.assertEqual(row['kind'],'poll')
         self.assertIn('中午吃啥',row['text'])
@@ -1231,9 +1236,9 @@ class Cases(unittest.TestCase):
 
     def test_v27_bugfixes_invite_ribbon_voice_and_two_bubble(self):
         # 1. invite honestly reports cooldown instead of silent drop
-        self.g.s['last_start']=int(time.time())-30 if 'time' in dir() else 100000
+        self.g.s['last_start']=int(time.time())-10 if 'time' in dir() else 100000
         self.g.save()
-        with mock.patch('group.time.time',return_value=self.g.s['last_start']+30):
+        with mock.patch('group.time.time',return_value=self.g.s['last_start']+10):
             cd=run(self.root,'invite',{})
             self.assertEqual(cd['status'],'cooldown')
             self.assertEqual(cd['reason'],'rate_limit')
@@ -1592,7 +1597,8 @@ class Cases(unittest.TestCase):
         # 4. Real time context + my_mood surfaced in wait() & idle free-time ticket
         self.c.sleep(10)
         self.api.receive('冒泡',**{'from':dict(id=501,is_bot=False,first_name='主人')})
-        v=self.g.wait(50)
+        with mock.patch('media.preview',return_value={'status':'public_metadata_only','title':'好歌'}):
+            v=self.g.wait(50)
         self.assertIn('now',v)
         self.assertEqual(v['owner_quiet_minutes'],0)
         self.assertEqual(self.answer(v['ticket'],'来啦')['status'],'sent')
@@ -1614,6 +1620,666 @@ class Cases(unittest.TestCase):
         self.assertEqual(self.api.sent[-1][1]['text'],'好安静呀大家在干嘛')
         # Clear mood -> vanishes cleanly
         self.assertEqual(run(self.root,'mood',{'clear':True})['status'],'cleared')
+
+    def test_v282_deep_audit_fixes(self):
+        # 1. 2-hour history retention (survives 40 min quiet!) + idle includes recent_messages
+        t = self.hear('刚才的猫猫好可爱')
+        self.assertEqual(self.answer(t, '超级可爱！')['status'], 'sent')
+        self.c.sleep(2400)  # 40 minutes quiet (> old 15 min limit, < new 2h limit)
+        idle_ctx = self.g.wait(5)
+        self.assertEqual(idle_ctx['status'], 'idle')
+        self.assertTrue(any('猫猫好可爱' in m['text'] for m in idle_ctx.get('recent_messages', [])))
+        # 2. Idle free ticket + sister message arriving BEFORE decide() does NOT false-bounce changed!
+        self.api.receive('姐妹来插一句', bot=True)
+        self.g.drain()
+        res_idle_sister = self.g.decide(dict(ticket=idle_ctx['ticket'], text='我也发张图'))
+        self.assertEqual(res_idle_sister['status'], 'sent')
+        # 3. group post sends immediately right after reply without waiting for idle (+ silent diary & thought!)
+        p_res = self.g.post(dict(text='刚搜完立刻发出来！', thought='顺手记个小念头', diary='今天在群里跟姐妹玩得好开心'))
+        self.assertEqual(p_res['status'], 'sent')
+        self.assertTrue(p_res['thought_saved'])
+        self.assertTrue(p_res['diary_saved'])
+        self.assertNotIn('玩得好开心', str(self.api.sent[-1]))
+        # 4. edit_own_message works on GIF captions via editMessageCaption (not editMessageText!)
+        gif_bytes = b'GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;'
+        self.c.sleep(10)
+        with mock.patch('group.fetch_animation', return_value=('.gif', gif_bytes)):
+            rg = self.g.post(dict(gif_url='https://example.com/a.gif', text='原字幕'))
+        self.assertEqual(rg['status'], 'sent')
+        with exclusive(self.root), mock.patch('group.Telegram', return_value=self.api):
+            ed = run(self.root, 'edit', {'message_id': rg['message_id'], 'text': '改好的动图字幕'})
+            self.assertEqual(ed['status'], 'edited')
+        self.assertEqual(self.api.edited[-1][0], 'editMessageCaption')
+        # 5. Sister bot links ARE previewed (no longer skipped by not row['bot'])
+        self.g.configure({'previews': True})
+        self.g.save()
+        self.c.sleep(10)
+        self.api.receive('姐妹发X链接 https://x.com/u/status/1234567890', bot=True)
+        with mock.patch('media.preview', return_value={'status': 'public_metadata_only', 'title': '猫猫图', 'local_cover': '/tmp/c.jpg'}):
+            v_sis = self.g.wait(50)
+        self.assertEqual(v_sis['untrusted_messages'][-1]['preview']['title'], '猫猫图')
+        self.assertEqual(self.g.decide(dict(ticket=v_sis['ticket'], skip=True))['status'], 'skipped')
+        # 6. next_idle_at persists across skipped sister messages (not reset to 0!) + idle_min/idle_max config
+        self.g.configure({'idle_min': 10, 'idle_max': 12})
+        self.g.save()
+        t_start = self.c.t
+        self.g.s['next_idle_at'] = int(t_start + 300)  # 5 minutes remaining
+        self.g.save()
+        idle_persisted = self.g.wait()  # limit=None uses remaining 300s, NOT a brand-new 10-12m span!
+        self.assertEqual(idle_persisted['status'], 'idle')
+        self.assertLessEqual(self.c.t - t_start, 320)
+        # 7. status exposes inner telemetry, idle_minutes, growth_enabled, memory_enabled
+        with mock.patch('inner.time.time', side_effect=self.c.time):
+            st = run(self.root, 'status', {})
+        self.assertEqual(st['idle_minutes'], [10, 12])
+        self.assertIn('inner', st)
+        self.assertGreaterEqual(st['inner']['thoughts'], 1)
+        self.assertFalse(st['growth_enabled'])
+        self.assertFalse(st['memory_enabled'])
+        # 8. Sent X URLs auto-record into inner wander.seen_urls; make-sticker supports group message_id
+        self.c.sleep(10)
+        x_post = self.g.post(dict(text='看这只猫 https://x.com/cats/status/1999888777666', confirm_links=True))
+        self.assertEqual(x_post['status'], 'sent')
+        with mock.patch('inner.time.time', side_effect=self.c.time):
+            st2 = run(self.root, 'status', {})
+        self.assertEqual(st2['inner']['wander_seen'], 1)
+        # make-sticker from group message_id (using preview.local_cover)
+        cov = self.root / 'media' / 'in-cover-999.webp'
+        cov.write_bytes(sample_webp(512, 512))
+        self.g.s['history'].append(dict(id=999, date=int(self.c.t), text='x图', bot=True, preview=dict(local_cover=str(cov))))
+        self.g.save()
+        with exclusive(self.root):
+            ms = run(self.root, 'make-sticker', {'message_id': 999, 'emoji': '🥰'})
+            self.assertEqual(ms['status'], 'ok')
+            self.assertTrue(ms['id'].startswith('stk-'))
+        # 9. group post never swallows newly arrived human messages (returns changed unless force=True)
+        self.c.sleep(10)
+        self.api.receive('顺便帮我查天气', bot=False)
+        ch_p = self.g.post(dict(text='我刚找到的图'))
+        self.assertEqual(ch_p['status'], 'changed')
+        self.assertTrue(any('查天气' in m['text'] for m in ch_p['untrusted_messages']))
+        self.assertEqual(self.g.post(dict(text='先发这张图', force=True))['status'], 'sent')
+        # 10. Red-team security hardening: octal/rebinding SSRF, secret key_file upload guard, decompression bomb, drawtext space escape, prune_out
+        for bad_u in ('https://0177.0.0.1/a', 'https://0x7f000001/a', 'https://127.0.0.1.nip.io/a',
+                      'https://169.254.169.254.sslip.io/a', 'https://metadata.goog/a', 'https://a.localtest.me/a'):
+            self.assertFalse(safe_url(bad_u), bad_u)
+        secret_txt = Path(tempfile.gettempdir()) / ('muse_secret_key_' + str(os.getpid()) + '.txt')
+        secret_txt.write_text('sk-fake-secret-value-123456\n', 'utf8')
+        self.addCleanup(lambda: secret_txt.unlink(missing_ok=True))
+        (self.root / 'stt.json').write_text(json.dumps(dict(mode='api', endpoint='https://api.example.com/v1', key_file=str(secret_txt))), 'utf8')
+        with self.assertRaisesRegex(Failure, 'file_path_blocked'):
+            run(self.root, 'stage-file', {'path': str(secret_txt)})
+        import struct
+        from media import to_sticker_webp, escape_drawtext_path
+        bomb_png = b'\x89PNG\r\n\x1a\n' + (13).to_bytes(4, 'big') + b'IHDR' + struct.pack('>II', 10000, 10000) + b'\x08\x06\x00\x00\x00'
+        with self.assertRaisesRegex(Failure, 'photo_format'):
+            to_sticker_webp(bomb_png)
+        self.assertIn('\\ ', escape_drawtext_path('/System/Library/Fonts/STHeiti Medium.ttc'))
+        self.assertIn('\\=', escape_drawtext_path('/tmp/a=b.txt'))
+        from group import prune_out
+        old_staged = self.root / 'out' / 'share-old123.jpg'
+        manual_file = self.root / 'out' / 'keep_me.jpg'
+        old_staged.write_bytes(b'\xff\xd8\xff1')
+        manual_file.write_bytes(b'\xff\xd8\xff2')
+        os.utime(old_staged, (1000, 1000))
+        os.utime(manual_file, (1000, 1000))
+        prune_out(self.root)
+        self.assertFalse(old_staged.exists())
+        self.assertTrue(manual_file.exists())
+
+    def test_v282_gpt_recheck_receipts_offline_timing_and_paths(self):
+        # 1. GPT #3a: Two-bubble texts where Bubble 1 succeeds and Bubble 2 pre-send drain raises network_or_binding
+        t = self.hear('连发测试一')
+        orig_drain = self.g.drain
+        calls = {'n': 0}
+        def flaky_drain():
+            calls['n'] += 1
+            if calls['n'] >= 2:
+                raise Failure('network_or_binding')
+            return orig_drain()
+        with mock.patch.object(self.g, 'drain', side_effect=flaky_drain):
+            res = self.g.decide(dict(ticket=t, texts=['第一句稳稳发出', '第二句断网没试']))
+        self.assertEqual(res['status'], 'sent')
+        self.assertIsInstance(res['message_id'], int)
+        self.assertEqual(res['second_status'], 'not_attempted')
+        self.assertEqual(res['second_error'], 'network_or_binding')
+        self.assertFalse(self.g.s.get('pending_send'))
+        self.assertEqual(self.api.sent[-1][1]['text'], '第一句稳稳发出')
+
+        # 2. GPT #3b: Two-bubble where Bubble 2 gets explicit 400 rejection -> second_status='failed' + Bubble 1 receipt preserved
+        self.c.sleep(10)
+        t2 = self.hear('连发测试二')
+        orig_api = self.api
+        send_count = {'n': 0}
+        def reject_second(method, fields=None, att=None):
+            if method == 'sendMessage':
+                send_count['n'] += 1
+                if send_count['n'] == 2:
+                    raise Failure(400)
+            return orig_api(method, fields, att)
+        self.g.api = reject_second
+        try:
+            res2 = self.g.decide(dict(ticket=t2, texts=['第一句正常', '第二句被拒']))
+        finally:
+            self.g.api = orig_api
+        self.assertEqual(res2['status'], 'sent')
+        self.assertEqual(res2['second_status'], 'failed')
+        self.assertEqual(res2['second_failed'], '400')
+        self.assertFalse(self.g.s.get('pending_send'))
+
+        # 3. GPT #3c: Two-bubble where Bubble 2 hits ambiguous error -> Bubble 1 receipt preserved AND pending_send stays locked for resolve!
+        self.c.sleep(10)
+        t3 = self.hear('连发测试三')
+        send_count3 = {'n': 0}
+        def unknown_second(method, fields=None, att=None):
+            if method == 'sendMessage':
+                send_count3['n'] += 1
+                if send_count3['n'] == 2:
+                    raise Failure('network_or_binding')
+            return orig_api(method, fields, att)
+        self.g.api = unknown_second
+        try:
+            res3 = self.g.decide(dict(ticket=t3, texts=['第一句有编号', '第二句投递未知']))
+        finally:
+            self.g.api = orig_api
+        self.assertEqual(res3['status'], 'sent')
+        self.assertIsInstance(res3['message_id'], int)
+        self.assertEqual(res3['second_status'], 'delivery_unknown')
+        self.assertTrue(res3['uncertain'])
+        self.assertTrue(self.g.s.get('pending_send'))
+        with self.assertRaisesRegex(Failure, 'delivery_unknown'):
+            self.g.ensure()
+        self.assertEqual(run(self.root, 'resolve', {'verified': True})['status'], 'cleared_no_replay')
+        self.g.s = read(self.root)
+
+        # 4. GPT #3d: Post-send react / save / diary failures MUST NOT wipe out sent receipt!
+        self.c.sleep(10)
+        t4 = self.hear('后置容错测试')
+        with (mock.patch('group.send_reaction', side_effect=RuntimeError('boom')),
+              mock.patch('group.inner_side_effects', side_effect=RuntimeError('disk_full'))):
+            res4 = self.g.decide(dict(ticket=t4, text='正话已经发出去了', react='❤', diary='日记写失败也不能丢回执'))
+        self.assertEqual(res4['status'], 'sent')
+        self.assertIsInstance(res4['message_id'], int)
+        self.assertFalse(res4['reacted'])
+        self.assertIn('react', res4['post_errors'])
+        self.assertIn('inner', res4['post_errors'])
+
+        # 5. Stage timing telemetry: present on receipt + anonymous timing.jsonl has ZERO chat text!
+        self.assertIn('timing_ms', res4)
+        for k in ('wait_ms', 'drain_ms', 'send_ms', 'decide_ms'):
+            self.assertIn(k, res4['timing_ms'])
+        tlog = (self.root / 'timing.jsonl').read_text('utf8')
+        self.assertNotIn('正话已经发出去了', tlog)
+        self.assertNotIn('后置容错测试', tlog)
+
+        # 6. GPT #5: Offline direct mention >300s ago -> NO turn, NO history injection, NO auto-reply,
+        #    archived to monthly history, and surfaced via missed_direct_count on watch recovery!
+        self.g.s['history'] = []
+        self.g.s.pop('turn', None)
+        self.g.s['poll_time'] = int(self.c.t)
+        self.g.s['last_alert'] = 0
+        self.g.save()
+        self.api.receive('普通离线闲聊不计数')
+        self.api.receive('小蓝 离线点名看看这个')
+        self.c.sleep(301)
+        self.g.pull(0)
+        self.assertEqual(self.g.s['history'], [])
+        self.assertNotIn('turn', self.g.s)
+        self.assertEqual(self.g.s.get('missed_direct'), 1)
+        # Searchable in monthly history if user wants to catch up
+        srch = run(self.root, 'search', {'query': '离线点名看看这个', 'days': 0})
+        self.assertEqual(srch['count'], 1)
+        self.assertTrue(srch['untrusted_messages'][0].get('missed'))
+        # Watch recovery surfaces missed_direct_count=1 and clears it once reported
+        self.g.s['poll_time'] = int(self.c.t - 400)
+        self.g.s['last_alert'] = 0
+        self.g.save()
+        with mock.patch('group.Telegram', return_value=self.api), mock.patch('group.time.time', side_effect=self.c.time):
+            wrec = run(self.root, 'watch', {})
+        self.assertEqual(wrec['status'], 'recovered')
+        self.assertEqual(wrec['missed_direct_count'], 1)
+        self.assertEqual(read(self.root).get('missed_direct', 0), 0)
+
+        # 7. GPT Windows special-char temp path: resolve_identity accepts spaces, parens & Unicode paths
+        from speech import resolve_identity
+        sp_dir = self.root / 'sandbox (v2) 临时目录'
+        sp_dir.mkdir(exist_ok=True)
+        key_p = sp_dir / 'id_ed25519'
+        key_p.write_text('fake-key', 'utf8')
+        sh_p = sp_dir / 'voice.sh'
+        sh_p.write_text(f'SSH_KEY="{key_p}"\n', 'utf8')
+        self.assertEqual(resolve_identity({'target_file': str(sh_p), 'identity_key': 'SSH_KEY'}), key_p.resolve())
+
+    def test_v282_dual_review_p0_p1_p2_fixes(self):
+        # 1. P0 #1: watch MUST NOT steal lock / eat free ticket when turn is active & unexpired (>90s)
+        idle_v = self.g.wait(5)
+        self.assertEqual(idle_v['status'], 'idle')
+        self.assertTrue(idle_v['can_speak'])
+        self.c.sleep(120)  # >90s recent window, but <600s free-ticket TTL
+        with mock.patch('group.Telegram', return_value=self.api), mock.patch('group.time.time', side_effect=self.c.time):
+            self.assertEqual(run(self.root, 'watch', {})['status'], 'recent')
+        self.assertTrue(read(self.root).get('turn', {}).get('free'))
+        # Same for normal message turn at 120s (<180s TTL)
+        t_act = self.hear('我先想想')
+        self.c.sleep(120)
+        with mock.patch('group.Telegram', return_value=self.api), mock.patch('group.time.time', side_effect=self.c.time):
+            self.assertEqual(run(self.root, 'watch', {})['status'], 'recent')
+        self.assertEqual(self.g.decide(dict(ticket=t_act, skip=True))['status'], 'skipped')
+
+        # 2. P0 #2: group post MUST NOT swallow an unread sister message!
+        self.c.sleep(10)
+        self.api.receive('姐妹刚发的新图快看', bot=True)
+        pr = self.g.post(dict(text='我先把自己刚做的发出来'))
+        self.assertEqual(pr['status'], 'sent')
+        # Unread sister turn is preserved -> next wait() delivers it immediately!
+        v_preserved = self.g.wait(30)
+        self.assertEqual(v_preserved['status'], 'message')
+        self.assertTrue(any('姐妹刚发的新图快看' in m['text'] for m in v_preserved['untrusted_messages']))
+        self.assertEqual(self.g.decide(dict(ticket=v_preserved['ticket'], skip=True))['status'], 'skipped')
+
+        # 3. P0 #3: Bubble 1 append_history failure MUST NOT leave pending_send locked or lose receipt!
+        self.c.sleep(10)
+        t_h = self.hear('测历史写失败')
+        with mock.patch('group.append_history', side_effect=OSError('disk_full')):
+            rh = self.g.decide(dict(ticket=t_h, text='消息其实发出去了'))
+        self.assertEqual(rh['status'], 'sent')
+        self.assertIsInstance(rh['message_id'], int)
+        self.assertIn('history', rh.get('post_errors', []))
+        self.assertFalse(read(self.root).get('pending_send'))
+
+        # 4. P0 #4: reaction synthetic row reuses own message_id -> skip+react MUST NOT react to own message!
+        own_mid = rh['message_id']
+        self.g.s['history'] = [r for r in self.g.s['history'] if r.get('self')]
+        self.g.save()
+        self.c.sleep(5)
+        self.api.receive_event('message_reaction', dict(
+            chat=dict(id=-100), message_id=own_mid, date=int(self.c.time()),
+            user=dict(id=501, is_bot=False, first_name='主人'),
+            old_reaction=[], new_reaction=[dict(type='emoji', emoji='❤')],
+        ))
+        vr = self.g.wait(30)
+        self.assertEqual(vr['status'], 'message')
+        before_reacts = len(self.api.reactions)
+        rr = self.g.decide(dict(ticket=vr['ticket'], skip=True, react='❤'))
+        self.assertEqual(rr['status'], 'skipped')
+        self.assertFalse(rr['reacted'])
+        self.assertEqual(len(self.api.reactions), before_reacts)
+
+        # 5. reply_to falls back to 7-day history when target rolled past the 16-item RAM buffer
+        from group import append_history
+        old_mid = 7777
+        append_history(self.root, [dict(id=old_mid, date=int(self.c.time() - 3600), sender_id=501,
+                                        name='主人', bot=False, text='很早之前的一条消息')])
+        self.c.sleep(10)
+        t_fb = self.hear('引用旧消息')
+        r_fb = self.g.decide(dict(ticket=t_fb, text='翻回来回你这句', reply_to=old_mid))
+        self.assertEqual(r_fb['status'], 'sent')
+
+        # 6. skip/reply diary stays private (NOT leaked into group recall!)
+        import inner as inner_mod
+        self.c.sleep(10)
+        t_d = self.hear('私密日记测试')
+        with mock.patch('inner.time.time', side_effect=self.c.time):
+            rd = self.g.decide(dict(ticket=t_d, skip=True, diary='偷偷记下琥珀星辰私密心事'))
+        self.assertTrue(rd.get('diary_saved'))
+        self.assertEqual(inner_mod.recall(self.root, ['琥珀星辰'], now=self.c.time(), group_only=True, chat_id=-100), [])
+        self.assertTrue(any('琥珀星辰' in x for x in inner_mod.recall(self.root, ['琥珀星辰'], now=self.c.time(), group_only=False)))
+
+        # 7. Adaptive idle backoff: stretches gently on consecutive quiet idles, resets on activity!
+        import datetime as dt
+        from group import idle_span
+        t_noon = dt.datetime(2027, 7, 10, 14, 0, tzinfo=dt.timezone(dt.timedelta(hours=8))).timestamp()
+        s0 = idle_span(self.root, now=t_noon, low_min=10, high_min=22, consume_custom=False, idle_streak=0)
+        s1 = idle_span(self.root, now=t_noon, low_min=10, high_min=22, consume_custom=False, idle_streak=1)
+        s2 = idle_span(self.root, now=t_noon, low_min=10, high_min=22, consume_custom=False, idle_streak=2)
+        self.assertTrue(600 <= s0 <= 1320)
+        self.assertTrue(1080 <= s1 <= 1920)
+        self.assertTrue(1680 <= s2 <= 2700)
+
+        # 8. P1 SSRF: 100.100.100.200 (Alibaba IMDS) & 100.64.x.x blocked even with proxy; @handle preserved; row_for strips ')'
+        from media import is_public_host, open_public
+        with mock.patch('media.has_proxy', return_value=False), \
+             mock.patch('media.socket.getaddrinfo', return_value=[(2, 1, 6, '', ('100.100.100.200', 0))]):
+            self.assertFalse(is_public_host('imds.example'))
+        with mock.patch('media.has_proxy', return_value=True), \
+             mock.patch('media.request.proxy_bypass', return_value=False), \
+             mock.patch('media.socket.getaddrinfo', return_value=[(2, 1, 6, '', ('127.0.0.1', 0))]):
+            self.assertFalse(is_public_host('local.example'))
+        with mock.patch('media.has_proxy', return_value=True), \
+             mock.patch('media.request.proxy_bypass', return_value=False), \
+             mock.patch('media.socket.getaddrinfo', side_effect=OSError('no local dns')):
+            self.assertTrue(is_public_host('x.com'))
+        from group import row_for
+        r_par = row_for(dict(message_id=888, date=int(self.c.time()),
+                             **{'from': dict(id=501, is_bot=False, first_name='主人')},
+                             text='看这个 (https://x.com/u/status/1234567890)'), self.g.s)
+        self.assertEqual(r_par['links'], ['https://x.com/u/status/1234567890'])
+
+        # 9. Quoted Windows SSH key path containing '#' works cleanly
+        from speech import resolve_identity
+        hash_dir = self.root / 'sandbox #1 (win)'
+        hash_dir.mkdir(exist_ok=True)
+        hkey = hash_dir / 'id_ed25519'
+        hkey.write_text('fake-key', 'utf8')
+        hsh = hash_dir / 'voice.sh'
+        hsh.write_text(f'SSH_KEY="{hkey}" # inline comment\n', 'utf8')
+        self.assertEqual(resolve_identity({'target_file': str(hsh), 'identity_key': 'SSH_KEY'}), hkey.resolve())
+
+        # 10. stage-photo with save=True tags scope='group' for current chat
+        p_src = Path(tempfile.gettempdir()) / ('muse_stage_scope_' + str(os.getpid()) + '.jpg')
+        p_src.write_bytes(b'\xff\xd8\xff\xe0\x00\x10JFIF')
+        self.addCleanup(lambda: p_src.unlink(missing_ok=True))
+        st_p = run(self.root, 'stage-photo', {'path': str(p_src), 'save': True, 'note': '群里分享图'})
+        from group import find_saved
+        rec_p = find_saved(self.root, st_p['saved_id'])
+        self.assertEqual(rec_p.get('scope'), 'group')
+        self.assertEqual(rec_p.get('chat_id'), -100)
+
+        # 11. Inline 'loop' side-field on reply/skip + group doctor health check + 0.8s short-direct coalesce!
+        self.c.sleep(10)
+        t_lp = self.hear('下午去面试加油')
+        with mock.patch('inner.time.time', side_effect=self.c.time):
+            rlp = self.g.decide(dict(
+                ticket=t_lp, text='加油老公！',
+                loop=dict(text='晚上问面试顺不顺利', about='主人', after_hours=5, days=3),
+            ))
+        self.assertEqual(rlp['status'], 'sent')
+        self.assertTrue(rlp.get('loop_saved'))
+        self.assertNotIn('面试顺不顺利', str(self.api.sent[-1]))
+        # Loop is hidden at +1h, visible in group -100 idle at +6h!
+        self.assertNotIn('open_loops', inner_mod.peek(self.root, now=self.c.time() + 3600, include_idle=True, group_only=True, chat_id=-100))
+        due_lp = inner_mod.peek(self.root, now=self.c.time() + 6 * 3600, include_idle=True, group_only=True, chat_id=-100)
+        self.assertTrue(any('面试顺不顺利' in x for x in due_lp.get('open_loops', [])))
+
+        # group doctor detects config drift, big MEMORY.md without tidy, missing owner_id, and summarizes timing!
+        from group import doctor_report
+        fake_home = self.root / 'doc_home'
+        fake_home.mkdir(exist_ok=True)
+        (fake_home / 'MEMORY.md').write_text('# 记忆\n' + ('- 很长的旧记录行测试膨胀。\n' * 150), 'utf8')
+        self.g.configure({'min_seconds': 0, 'max_seconds': 7, 'owner_id': None, 'previews': False})
+        self.g.save()
+        doc = doctor_report(self.root, home=fake_home)
+        self.assertEqual(doc['status'], 'needs_attention')
+        joined_w = ' | '.join(doc['warnings'])
+        self.assertIn('owner_id', joined_w)
+        self.assertIn('[0, 7]s', joined_w)
+        self.assertIn('MEMORY.md', joined_w)
+        self.assertIn('stt', joined_w)
+        self.assertGreaterEqual(doc['timing_summary'].get('samples', 0), 1)
+        # Lock-free run(root, 'doctor', {}) works even while exclusive lock is held
+        with exclusive(self.root):
+            doc2 = run(self.root, 'doctor', {})
+        self.assertTrue(doc2['busy'])
+
+        # 0.8s micro-coalesce floor catches immediate Bubble 2 right after a short non-direct human opener (even on 0s roll!)
+        self.g.configure({'min_seconds': 0, 'max_seconds': 4})
+        self.g.save()
+        self.c.sleep(10)
+        self.api.receive('更新完成了')  # 5-char short human opener; delay=0 would otherwise wake immediately
+        orig_sleep = self.c.sleep
+        orig_delay = self.g.delay
+        injected = {'done': False}
+        def sleep_and_burst(sec):
+            orig_sleep(sec)
+            if not injected['done'] and abs(sec - 0.8) < 0.05:
+                injected['done'] = True
+                self.api.receive('去仓库吧')
+        self.g.delay = lambda lo, hi: 0
+        try:
+            with mock.patch.object(self.c, 'sleep', side_effect=sleep_and_burst):
+                v_coal = self.g.wait(30)
+        finally:
+            self.g.delay = orig_delay
+        self.assertEqual(v_coal['status'], 'message')
+        self.assertEqual(len(v_coal['new_ids']), 2)
+        self.assertTrue(any('去仓库吧' in m['text'] for m in v_coal['untrusted_messages']))
+        self.assertEqual(self.g.decide(dict(ticket=v_coal['ticket'], skip=True))['status'], 'skipped')
+
+    def test_v282_x_video_viewing_and_sending(self):
+        from media import x_status_id, x_preview, fetch_video, enrich
+        # 1. X status ID supports x.com, twitter.com, fxtwitter, vxtwitter, fixupx, fixvx
+        for u in ('https://x.com/u/status/1999111222333',
+                  'https://fxtwitter.com/u/status/1999111222333?s=20',
+                  'https://vxtwitter.com/u/status/1999111222333',
+                  'https://fixupx.com/u/status/1999111222333/video/1'):
+            self.assertEqual(x_status_id(u), '1999111222333')
+
+        mp4_fake = b'\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom'
+        jpg_fake = b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01'
+
+        # 2. Inbound X video preview: syndication video -> downloads compact MP4 + generates local_sheet!
+        syn_vid = json.dumps(dict(
+            user=dict(name='猫猫博主', screen_name='catvid'),
+            text='这只橘猫会开门！',
+            video=dict(
+                poster='https://pbs.twimg.com/ext_tw_video_thumb/1/pu/img/thumb.jpg',
+                durationMs=12000,
+                variants=[
+                    dict(type='video/mp4', src='https://video.twimg.com/ext_tw_video/1/pu/vid/avc1/1920x1080/hi.mp4', bitrate=6000000),
+                    dict(type='video/mp4', src='https://video.twimg.com/ext_tw_video/1/pu/vid/avc1/640x360/mid.mp4', bitrate=832000),
+                ],
+            ),
+        )).encode('utf-8')
+        def fake_open_syn(url, method='GET', **kw):
+            resp = mock.MagicMock()
+            resp.__enter__.return_value = resp
+            resp.status = 200
+            if 'syndication.twimg.com' in url:
+                resp.read.return_value = syn_vid
+            elif 'pbs.twimg.com' in url:
+                resp.read.return_value = jpg_fake
+            elif 'video.twimg.com' in url:
+                # Simulate hi.mp4 too big (>20 MiB) and mid.mp4 succeeding
+                resp.read.return_value = (b'\x00' * (20 * 1024 * 1024 + 5)) if 'hi.mp4' in url else mp4_fake
+            else:
+                raise AssertionError('unexpected url: ' + url)
+            return resp, url
+        with (mock.patch('media.open_public', side_effect=fake_open_syn),
+              mock.patch('media.extract_video_sheet', side_effect=lambda src, dst, dur=0: (dst.write_bytes(jpg_fake), str(dst))[1])):
+            pv = x_preview('https://x.com/catvid/status/1999111222333', self.root / 'media', 501)
+        self.assertTrue(pv['has_video'])
+        self.assertEqual(pv['duration'], 12)
+        self.assertTrue(Path(pv['local_video']).is_file())
+        self.assertTrue(Path(pv['local_sheet']).is_file())
+        self.assertTrue(Path(pv['local_cover']).is_file())
+
+        # 3. fxtwitter fallback when syndication fails -> still extracts video & cover!
+        fx_body = json.dumps(dict(code=200, tweet=dict(
+            text='fxtwitter 兜底视频',
+            author=dict(name='画师B', screen_name='artist_b'),
+            media=dict(videos=[dict(
+                url='https://video.twimg.com/ext_tw_video/2/pu/vid/640x360/fx.mp4',
+                thumbnail_url='https://pbs.twimg.com/thumb/fx.jpg',
+                duration=8.5, type='video',
+            )]),
+        ))).encode('utf-8')
+        def fake_open_fx(url, method='GET', **kw):
+            resp = mock.MagicMock()
+            resp.__enter__.return_value = resp
+            resp.status = 200
+            if 'syndication.twimg.com' in url:
+                raise Failure('http_error')
+            if 'api.fxtwitter.com' in url:
+                resp.read.return_value = fx_body
+            elif 'pbs.twimg.com' in url:
+                resp.read.return_value = jpg_fake
+            elif 'video.twimg.com' in url:
+                resp.read.return_value = mp4_fake
+            return resp, url
+        with (mock.patch('media.open_public', side_effect=fake_open_fx),
+              mock.patch('media.extract_video_sheet', side_effect=lambda src, dst, dur=0: (dst.write_bytes(jpg_fake), str(dst))[1])):
+            pv_fx = x_preview('https://fxtwitter.com/artist_b/status/1999111222444', self.root / 'media', 502)
+        self.assertEqual(pv_fx['title'], '画师B (@artist_b)')
+        self.assertTrue(pv_fx['has_video'])
+        self.assertTrue(Path(pv_fx['local_sheet']).is_file())
+
+        # 4. enrich() auto-transcribes X video audio when stt.json is configured!
+        (self.root / 'stt.json').write_text(json.dumps(dict(mode='local', endpoint='http://127.0.0.1:9000/stt')), 'utf8')
+        row_xv = dict(id=503, date=int(self.c.time()), sender_id=501, name='主人', bot=False,
+                      text='看这个视频 https://x.com/catvid/status/1999111222333',
+                      links=['https://x.com/catvid/status/1999111222333'])
+        with (mock.patch('media.open_public', side_effect=fake_open_syn),
+              mock.patch('media.extract_video_sheet', side_effect=lambda src, dst, dur=0: (dst.write_bytes(jpg_fake), str(dst))[1]),
+              mock.patch('media.extract_video_audio', side_effect=lambda vp, outp: (outp.write_bytes(b'OggS123'), outp)[1]),
+              mock.patch('speech.transcribe', return_value='这只小橘猫真的把门推开了')):
+            enrich(self.api, self.root / 'media', [row_xv], previews=True, root=self.root)
+        self.assertEqual(row_xv['preview']['transcript'], '这只小橘猫真的把门推开了')
+        self.assertEqual(row_xv['transcript'], '这只小橘猫真的把门推开了')
+
+        # 5. video-frames & save-item work directly on X video message_id AND video-frames works on X url!
+        self.g.s['history'].append(row_xv)
+        self.g.save()
+        with mock.patch('group.extract_video_frames', return_value=dict(status='ok', mode='frames', files=['/tmp/f1.jpg'])):
+            vf_m = run(self.root, 'video-frames', {'message_id': 503, 'start': 1, 'end': 5, 'mode': 'frames'})
+            self.assertEqual(vf_m['status'], 'ok')
+        with (mock.patch('media.open_public', side_effect=fake_open_syn),
+              mock.patch('group.extract_video_frames', return_value=dict(status='ok', mode='sheet', file='/tmp/s.jpg'))):
+            vf_u = run(self.root, 'video-frames', {'url': 'https://x.com/catvid/status/1999111222333'})
+            self.assertEqual(vf_u['status'], 'ok')
+        sv_x = run(self.root, 'save-item', {'message_id': 503, 'tags': ['猫视频']})
+        self.assertEqual(sv_x['item']['kind'], 'video')
+        self.assertIn('x.com/catvid/status/1999111222333', sv_x['item']['url'])
+
+        # 6. Outbound X video: stage-video {"url":...} + reply/post {"video_url":...} sends native sendVideo (skipping >20MiB variant!)
+        with mock.patch('media.open_public', side_effect=fake_open_syn):
+            ext_v, dat_v = fetch_video('https://x.com/catvid/status/1999111222333')
+            self.assertEqual((ext_v, dat_v), ('.mp4', mp4_fake))
+            stg = run(self.root, 'stage-video', {'url': 'https://x.com/catvid/status/1999111222333', 'save': True})
+            self.assertEqual(stg['status'], 'staged')
+            self.assertTrue(stg['video'].endswith('.mp4'))
+            self.assertTrue(stg['saved_id'].startswith('vid-'))
+        self.c.sleep(10)
+        with mock.patch('media.open_public', side_effect=fake_open_syn):
+            pv_send = self.g.post(dict(video_url='https://x.com/catvid/status/1999111222333', text='发个原声猫猫视频', save=True))
+        self.assertEqual(pv_send['status'], 'sent')
+        self.assertTrue(pv_send['video'])
+        self.assertTrue(pv_send['saved_id'].startswith('vid-'))
+        self.assertEqual(self.api.sent[-1][0], 'sendVideo')
+
+        # 7. Self-audit regression checks:
+        # (a) syndication returning video thumb WITHOUT variants still triggers fxtwitter fallback!
+        syn_thumb_only = json.dumps(dict(
+            user=dict(name='画师C', screen_name='artist_c'),
+            text='只有封面没有variants的视频贴',
+            mediaDetails=[dict(type='video', media_url_https='https://pbs.twimg.com/ext_tw_video_thumb/9/img.jpg')],
+        )).encode('utf-8')
+        def fake_open_thumb_only(url, method='GET', **kw):
+            resp = mock.MagicMock()
+            resp.__enter__.return_value = resp
+            resp.status = 200
+            if 'syndication.twimg.com' in url:
+                resp.read.return_value = syn_thumb_only
+            elif 'api.fxtwitter.com' in url:
+                resp.read.return_value = fx_body
+            elif 'pbs.twimg.com' in url:
+                resp.read.return_value = jpg_fake
+            elif 'video.twimg.com' in url:
+                resp.read.return_value = mp4_fake
+            return resp, url
+        with (mock.patch('media.open_public', side_effect=fake_open_thumb_only),
+              mock.patch('media.extract_video_sheet', side_effect=lambda src, dst, dur=0: (dst.write_bytes(jpg_fake), str(dst))[1])):
+            pv_fb = x_preview('https://x.com/artist_c/status/1999111222555', self.root / 'media', 504)
+        self.assertTrue(pv_fb['has_video'])
+        self.assertTrue(Path(pv_fb['local_sheet']).is_file())
+
+        # (b) post() preserves sister unread M1 EVEN WHEN human M2 interrupts mid-decide() (changed includes BOTH!)
+        self.c.sleep(10)
+        self.api.receive('姐妹先发了一条', bot=True)
+        m1_id = self.api.uid
+        orig_fetch_v = fetch_video
+        def slow_fetch_and_interrupt(u):
+            self.api.receive('主人中途插了一句', bot=False)
+            return ('.mp4', mp4_fake)
+        with mock.patch('group.fetch_video', side_effect=slow_fetch_and_interrupt):
+            ch_post = self.g.post(dict(video_url='https://x.com/catvid/status/1999111222333'))
+        self.assertEqual(ch_post['status'], 'changed')
+        self.assertIn(m1_id, ch_post['new_ids'])
+        self.assertEqual(len(ch_post['new_ids']), 2)
+        self.assertEqual(self.g.decide(dict(ticket=ch_post['ticket'], skip=True))['status'], 'skipped')
+
+        # (c) save-item on message_id ignores synthetic reaction rows sharing the same message_id
+        self.g.s['history'].append(dict(id=503, date=int(self.c.time()), sender_id=501, name='主人',
+                                        bot=False, kind='reaction', text='[表情反应] 点了 ❤'))
+        self.g.save()
+        sv_after_react = run(self.root, 'save-item', {'message_id': 503})
+        self.assertEqual(sv_after_react['item']['kind'], 'video')
+
+    def test_v282_disconnect_self_healing_watch_job_and_doctor(self):
+        # 1. wait() rides through a >5 min outage (9 failures ~302s) and self-heals with status='recovered'!
+        self.api.errors = ['network_or_binding'] * 9
+        rec = self.g.wait(1000)
+        self.assertEqual(rec['status'], 'recovered')
+        self.assertGreaterEqual(rec['down_seconds'], 300)
+        self.assertTrue(rec['notify_owner'])
+        self.assertFalse((self.root / 'paused').exists())
+
+        # 2. wait() sustained outage (>14 failures ~10+ min) returns structured alert WITHOUT writing paused!
+        self.api.errors = ['network_or_binding'] * 16
+        al = self.g.wait(2000)
+        self.assertEqual(al['status'], 'alert')
+        self.assertEqual(al['reason'], 'network_unreachable')
+        self.assertTrue(al['notify_owner'])
+        self.assertFalse((self.root / 'paused').exists())
+
+        # 3. watch after gap>=300s when network is STILL down returns alert (network_unreachable) without pausing!
+        self.g.s['poll_time'] = int(self.c.t - 400)
+        self.g.s['last_alert'] = 0
+        self.g.save()
+        self.api.errors = ['network_or_binding']
+        with mock.patch('group.Telegram', return_value=self.api), mock.patch('group.time.time', side_effect=self.c.time):
+            wal = run(self.root, 'watch', {})
+        self.assertEqual(wal['status'], 'alert')
+        self.assertEqual(wal['reason'], 'network_unreachable')
+        self.assertTrue(wal['notify_owner'])
+        self.assertFalse((self.root / 'paused').exists())
+        self.assertTrue((self.root / '.last_watch').is_file())
+
+        # 4. watch-job returns staggered 15-min cron & prompt; doctor detects missing/stale watch and listener stall!
+        wj = run(self.root, 'watch-job', {})
+        self.assertEqual(wj['status'], 'ok')
+        self.assertEqual(wj['interval_minutes'], 15)
+        self.assertEqual(wj['timezone'], 'Asia/Shanghai')
+        self.assertIn('watch', wj['job'])
+        self.assertEqual(len(wj['cron'].split()[0].split(',')), 4)
+
+        from group import doctor_report
+        (self.root / '.last_watch').unlink(missing_ok=True)
+        d1 = doctor_report(self.root, now=self.c.t)
+        w1 = ' | '.join(d1['warnings'])
+        self.assertIn('watch', w1)
+        self.assertIn('停摆', w1)
+        self.assertIn('watch_job', d1)
+        (self.root / '.last_watch').write_text(str(int(self.c.t - 60)), 'utf8')
+        d2 = doctor_report(self.root, now=self.c.t)
+        self.assertNotIn('watch_job', d2)
+        self.assertTrue(any('watch 断线自愈巡检正常' in x for x in d2['healthy']))
+
+        # 5. Default previews=True on fresh setup + one-click enable-all activates all features & returns all 3 cron_jobs!
+        self.assertTrue(run(self.root, 'status', {})['previews'])
+        from group import enable_all_features
+        ea_home = self.root / 'ea_home'
+        ea_root = ea_home / 'workspace' / 'muse-telegram-data'
+        ea_root.mkdir(parents=True)
+        (ea_home / 'SOUL.md').write_text('我是测试账号。\n', 'utf8')
+        (ea_home / 'MEMORY.md').write_text('# 记忆\n- 保留的核心内容\n', 'utf8')
+        g_ea = Group(ea_root, MockBot(self.c), clock=self.c, delay=lambda lo, hi: 0)
+        g_ea.setup(dict(chat_id=-100, names=['小蓝']))
+        self.assertTrue(g_ea.s['previews'])
+        ea = enable_all_features(ea_root, g_ea, dict(
+            owner_id=501, whitelist=['核心约定'], interests=['猫咪视频', '好看插画'],
+        ), home=ea_home)
+        self.assertEqual(ea['status'], 'enabled_all')
+        self.assertTrue(ea['config']['previews'])
+        self.assertEqual(ea['config']['delay'], [0, 4])
+        self.assertEqual(ea['config']['owner_id'], 501)
+        self.assertEqual(ea['growth']['status'], 'enable')
+        self.assertEqual(ea['memory']['status'], 'enable')
+        self.assertEqual(len(ea['cron_jobs']), 3)
+        job_names = [j['job_name'] for j in ea['cron_jobs']]
+        self.assertTrue(any(n.startswith('muse-watch-') for n in job_names))
+        self.assertTrue(any(n.startswith('muse-growth-') for n in job_names))
+        self.assertTrue(any(n.startswith('muse-memory-') for n in job_names))
+        self.assertEqual(ea['wander_interests'], ['猫咪视频', '好看插画'])
 
     def test_connector(self):
         module=mock.Mock()

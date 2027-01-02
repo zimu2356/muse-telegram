@@ -1,5 +1,6 @@
 """Optional TTS and inbound STT via local endpoint, verified SSH host, or local whisper. No shell interpolation."""
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -29,12 +30,25 @@ WHISPER_MODEL_DIRS = (
 )
 
 
-def literal_var(path, key, value_re, err):
+def literal_var(path, key, value_re, err, quoted_value_re=None):
     if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
         raise Failure(err)
     # Read a single literal assignment. Never source, eval or execute the existing script.
-    pattern = r"""^\s*(?:export\s+)?""" + key + r"""\s*=\s*(['"]?)(""" + value_re + r""")\1\s*(?:#.*)?$"""
-    matches = [m[2] for line in Path(path).expanduser().read_text('utf8').splitlines() if (m := re.fullmatch(pattern, line))]
+    if quoted_value_re is not None:
+        pat_q = r"""^\s*(?:export\s+)?""" + key + r"""\s*=\s*(['"])(""" + quoted_value_re + r""")\1\s*(?:#.*)?$"""
+        pat_u = r"""^\s*(?:export\s+)?""" + key + r"""\s*=\s*(""" + value_re + r""")\s*(?:#.*)?$"""
+        matches = []
+        for line in Path(path).expanduser().read_text('utf8').splitlines():
+            m = re.fullmatch(pat_q, line)
+            if m:
+                matches.append(m[2])
+            else:
+                m2 = re.fullmatch(pat_u, line)
+                if m2:
+                    matches.append(m2[1])
+    else:
+        pattern = r"""^\s*(?:export\s+)?""" + key + r"""\s*=\s*(['"]?)(""" + value_re + r""")\1\s*(?:#.*)?$"""
+        matches = [m[2] for line in Path(path).expanduser().read_text('utf8').splitlines() if (m := re.fullmatch(pattern, line))]
     if len(matches) != 1:
         raise Failure(err)
     return matches[0]
@@ -52,14 +66,18 @@ def resolve_identity(cfg):
         if not isinstance(raw, str) or not raw.strip():
             raise Failure('voice_identity')
     elif cfg.get('identity_key') and cfg.get('target_file'):
-        raw = literal_var(cfg['target_file'], cfg['identity_key'], r'(?:\$\{?HOME\}?/)?[~A-Za-z0-9_./\\:-]+', 'voice_identity')
-        raw = re.sub(r'^\$\{?HOME\}?/', '~/', raw)
+        raw = literal_var(
+            cfg['target_file'], cfg['identity_key'],
+            r'(?:\$\{?HOME\}?/)?[^\r\n\x00\'"`$;&|<>#]+', 'voice_identity',
+            quoted_value_re=r'(?:\$\{?HOME\}?/)?[^\r\n\x00\'"`$;&|<>]+',
+        )
+        raw = re.sub(r'^\$\{?HOME\}?/', '~/', raw).strip()
     else:
         return None
     p = Path(raw).expanduser()
     if not p.is_file():
         raise Failure('voice_identity')
-    return p
+    return p.resolve()
 
 
 def check_endpoint(url, err='voice_endpoint'):
@@ -289,7 +307,7 @@ def post_stt_api(cfg, payload, content_type, timeout=28):
     req = urlreq.Request(cfg['endpoint'], data=payload, method='POST', headers={
         'Authorization': 'Bearer ' + key,
         'Content-Type': content_type,
-        'User-Agent': 'MuseTelegram/2.8.1',
+        'User-Agent': 'MuseTelegram/2.8.2',
     })
     try:
         with urlreq.build_opener(NoRedirect()).open(req, timeout=timeout) as resp:
@@ -393,10 +411,10 @@ def transcribe(root, audio_path):
                         converted = to_wav_16k(audio_path, Path(tmp) / 'in.wav')
                         if converted:
                             src = converted
-                    cmd = [exe, '-m', str(Path(cfg['model_file']).expanduser()), '-nt', '-np']
+                    cmd = [exe, '-m', str(Path(cfg['model_file']).expanduser().resolve()), '-nt', '-np']
                     if cfg.get('language'):
                         cmd += ['-l', cfg['language']]
-                    cmd += ['-f', str(src)]
+                    cmd += ['-f', str(Path(src).resolve())]
                     out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                          timeout=25, check=True).stdout
                     return parse_stt_output(out)
@@ -568,8 +586,11 @@ def auto_stt(root, opts):
                 hint=('same-ssh' if voice_is_ssh else 'siliconflow_or_whisper'),
             )
     validate_stt(cfg)
-    tmp = root / 'stt.tmp'
-    tmp.write_text(json.dumps(cfg), 'utf-8')
+    tmp = root / ('stt.' + secrets.token_hex(4) + '.tmp')
+    with tmp.open('w', encoding='utf-8') as f:
+        json.dump(cfg, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
     tmp.replace(root / 'stt.json')
     out = dict(status='stt_configured', mode=cfg['mode'], language=cfg.get('language', ''))
     if cfg['mode'] == 'whisper':

@@ -368,6 +368,33 @@ class Trial(unittest.TestCase):
         self.assertEqual(res2['status'], 'consider')
         self.assertEqual(self.runjob('finish', ticket=t2, key='sound', line='我偏爱透光柔和的画面。', reason='连续两天喜欢')['status'], 'verified')
 
+    def test_sunday_threshold_detail_errors_and_open_loops_digest(self):
+        import memory as m
+        # 1. Sunday with memory-tidy enabled: small MEMORY.md (<threshold) MUST NOT block Sunday growth!
+        self.clock = int(g.dt.datetime(2027, 1, 17, 3, 20, tzinfo=g.dt.timezone(g.dt.timedelta(hours=8))).timestamp())  # Sunday
+        (self.home / 'MEMORY.md').write_text('# 很短的记忆\n- 只有两行\n', 'utf8')
+        m.run(self.home, 'enable', {'min_bytes': 4000, 'min_lines': 80}, self.clock)
+        # Seed an open loop to verify inner_digest includes open_loops
+        import inner
+        inner.run(self.base, 'loop-add', {'text': '问问最近新画师动态', 'about': '画师'}, now=self.clock)
+        beg_small = self.runjob('begin')
+        self.assertEqual(beg_small['status'], 'ready')
+        self.assertIn('问问最近新画师动态', beg_small.get('inner_digest', {}).get('open_loops', []))
+
+        # 2. When MEMORY.md IS above threshold on Sunday, growth DOES yield (defer_memory_day)!
+        (self.home / 'MEMORY.md').write_text('# 大记忆\n' + ('- 一行比较长的历史记忆内容用来超过阈值。\n' * 120), 'utf8')
+        self.assertEqual(self.runjob('begin')['status'], 'defer_memory_day')
+
+        # 3. Forbidden word rejection returns matched word in Failure.detail
+        with self.assertRaises(g.Failure) as cm1:
+            g.check_line('我喜欢和姐姐聊天。')
+        self.assertEqual(cm1.exception.code, 'out_of_scope')
+        self.assertEqual(cm1.exception.detail, ['姐姐'])
+        with self.assertRaises(g.Failure) as cm2:
+            g.short('泄露密码的备注', 80)
+        self.assertEqual(cm2.exception.code, 'unsafe_note')
+        self.assertEqual(cm2.exception.detail, ['密码'])
+
 
 if __name__=='__main__':
     unittest.main()

@@ -172,7 +172,7 @@ def extract_appended_tail(current_text, before_body):
     return tail if tail.strip() else None
 
 
-def growth_ran_today(base, day):
+def growth_ran_today(base, bot, day, now):
     gfile = base / 'growth' / 'state.json'
     if not gfile.is_file() or gfile.is_symlink():
         return False
@@ -180,13 +180,72 @@ def growth_ran_today(base, day):
         gs = read_json(gfile)
     except Exception:
         return False
-    if gs.get('session') or gs.get('last_review') == day:
+    if gs.get('bot') != bot:
+        return False
+    if gs.get('last_review') == day:
+        return True
+    sess = gs.get('session')
+    if isinstance(sess, dict) and sess.get('day') == day and 0 <= now - sess.get('started', 0) <= 900:
         return True
     return False
 
 
+def existing_archive_norms(mem_dir):
+    out = set()
+    if not mem_dir.is_dir() or mem_dir.is_symlink():
+        return out
+    for f in mem_dir.glob('archive-????-??.md'):
+        if not f.is_file() or f.is_symlink():
+            continue
+        try:
+            for raw in f.read_text('utf8', errors='replace').splitlines():
+                s = raw.strip()
+                if s and not s.startswith('#') and not s.startswith('<!--'):
+                    out.add(norm_line(s))
+        except Exception:
+            continue
+    return out
+
+
 def norm_line(s):
     return re.sub(r'\s+', ' ', s.strip())
+
+
+def verify_accounting(old_body, new_body, clean_items, merged_raw, mem_dir):
+    """Hard check 4: full forward & reverse line accounting (no silent drops, no fabricated archive lines)."""
+    old_norms = {norm_line(x) for x in old_body.splitlines() if x.strip()}
+    new_norms = {norm_line(x) for x in new_body.splitlines() if x.strip()}
+    archived_norms = {norm_line(ln) for item in (clean_items or []) for ln in (item.get('lines') or [])}
+    orphan_archived = [ln for item in (clean_items or []) for ln in (item.get('lines') or [])
+                       if norm_line(ln) not in old_norms]
+    if orphan_archived:
+        raise Failure('archive_source_missing', detail=orphan_archived[:10])
+    merged_from_norms = set()
+    clean_merged = []
+    for mrec in (merged_raw or []):
+        require(isinstance(mrec, dict) and isinstance(mrec.get('from'), str) and isinstance(mrec.get('into'), str)
+                and 1 <= len(mrec['from'].strip()) <= 4000 and 1 <= len(mrec['into'].strip()) <= 4000
+                and '\n' not in mrec['from'] and '\n' not in mrec['into'],
+                'invalid_merged_items')
+        nf, ni = norm_line(mrec['from']), norm_line(mrec['into'])
+        require(nf in old_norms and ni in new_norms and nf != ni and ni not in old_norms, 'invalid_merged_items')
+        merged_from_norms.add(nf)
+        clean_merged.append({'from': mrec['from'].strip(), 'into': mrec['into'].strip()})
+    already_archived = existing_archive_norms(mem_dir)
+    accounted = archived_norms | already_archived | merged_from_norms
+    unaccounted = []
+    seen_un = set()
+    for raw_ln in old_body.splitlines():
+        s_ln = raw_ln.strip()
+        if not s_ln:
+            continue
+        nl = norm_line(s_ln)
+        if nl not in new_norms and nl not in accounted and nl not in seen_un:
+            seen_un.add(nl)
+            unaccounted.append(s_ln[:160])
+    if unaccounted:
+        raise Failure('unaccounted_removed', detail=unaccounted[:10])
+    return clean_merged
 
 
 def protected_lines(text, whitelist):
@@ -226,6 +285,20 @@ def strip_pointer(text):
     while cleaned and not cleaned[-1].strip():
         cleaned.pop()
     return nl.join(cleaned) + nl, nl
+
+
+def extract_pointer_block(text):
+    nl = '\r\n' if '\r\n' in text else '\n'
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == POINTER_TAG:
+            nxt = lines[i + 1] if i + 1 < len(lines) and lines[i + 1].strip().startswith('归档索引见 ~/memory/archive-index.md') else ''
+            return (POINTER_TAG + nl + nxt + nl) if nxt else (POINTER_TAG + nl)
+    return None
+
+
+def preserve_existing_pointer(body, existing_ptr, nl):
+    return (body + nl + existing_ptr) if existing_ptr else body
 
 
 def attach_pointer(text, archive_name, date_str):
@@ -447,24 +520,47 @@ class MemoryTidy:
             require(prop and d.get('proposal_id') == prop['id'] and d.get('reviewed') is True, 'no_matching_proposal')
             require(self.now <= prop['expires_at'], 'proposal_expired')
             before = safe_memory_file(self.mem_path)
+            before_str = before.decode('utf8')
+            arch_items = list(prop.get('archived_items') or [])
+            merged_list = list(prop.get('merged_items') or [])
+            if merged_list:
+                arch_items.append(dict(topic='合并前原文备份', lines=[m['from'] for m in merged_list]))
             preserved = 0
             if digest(before) == prop['before_hash']:
-                after = prop['after_text'].encode('utf8')
+                after_str = prop['after_text']
+                after_prot = {norm_line(x) for x in protected_lines(after_str, s['whitelist'])}
+                for pl in protected_lines(before_str, s['whitelist']):
+                    require(norm_line(pl) in after_prot, 'protected_line_removed')
+                after = after_str.encode('utf8')
             elif d.get('preserve_appended') is True:
-                cur_text = before.decode('utf8')
+                cur_text = before_str
                 tail = extract_appended_tail(cur_text, prop.get('before_body'))
                 require(tail is not None, 'file_changed')
                 after_body, nl = strip_pointer(prop['after_text'])
-                merged = attach_pointer(after_body.rstrip('\r\n') + nl + tail + nl, prop['archive_file'], prop['date_str'])
-                merged_norms = {norm_line(x) for x in merged.splitlines() if x.strip()}
+                combined_body = after_body.rstrip('\r\n') + nl + tail + nl
+                if arch_items:
+                    merged = attach_pointer(combined_body, prop['archive_file'], prop['date_str'])
+                else:
+                    merged = preserve_existing_pointer(
+                        combined_body,
+                        extract_pointer_block(cur_text) or extract_pointer_block(prop['after_text']),
+                        nl,
+                    )
+                merged_prot = {norm_line(x) for x in protected_lines(merged, s['whitelist'])}
                 for pl in protected_lines(cur_text, s['whitelist']):
-                    require(norm_line(pl) in merged_norms, 'protected_line_removed')
+                    require(norm_line(pl) in merged_prot, 'protected_line_removed')
                 after = merged.encode('utf8')
                 preserved = len([ln for ln in tail.splitlines() if ln.strip()])
             else:
                 raise Failure('file_changed')
-            arch_path, idx_path, added = self.append_archive(
-                prop['archive_file'], prop['date_str'], prop['summary'], prop['archived_items'])
+            cur_body, _ = strip_pointer(before_str)
+            fin_body, _ = strip_pointer(after.decode('utf8'))
+            verify_accounting(cur_body, fin_body, prop.get('archived_items') or [],
+                              merged_list, self.mem_dir)
+            arch_path, idx_path, added = ('', '', 0)
+            if arch_items:
+                arch_path, idx_path, added = self.append_archive(
+                    prop['archive_file'], prop['date_str'], prop['summary'], arch_items)
             res = self.commit(before, after, dict(op='tidy', summary=prop['summary'],
                                                   archive_file=prop['archive_file'], archived_added=added))
             res.update(archive_file=arch_path, index_file=idx_path, archived_added=added,
@@ -477,7 +573,7 @@ class MemoryTidy:
             require(s['enabled'], 'paused')
         idle(self.base, self.bot, self.now)
         if cmd == 'begin':
-            if not manual and growth_ran_today(self.base, self.day):
+            if not manual and growth_ran_today(self.base, self.bot, self.day, self.now):
                 return dict(status='defer_growth_day')
             if s.get('proposal'):
                 prop = s['proposal']
@@ -513,10 +609,12 @@ class MemoryTidy:
         new_content = d.get('new_content')
         summary = d.get('summary', '').strip()
         items = d.get('archived_items', [])
+        merged_raw = d.get('merged_items', [])
         require(isinstance(new_content, str) and new_content.strip() and len(new_content.encode('utf8')) <= 262144,
                 'invalid_content')
         require(isinstance(summary, str) and 1 <= len(summary) <= 80 and '\n' not in summary, 'invalid_summary')
-        require(isinstance(items, list) and 1 <= len(items) <= 20, 'invalid_archive_items')
+        require(isinstance(items, list) and len(items) <= 20, 'invalid_archive_items')
+        require(isinstance(merged_raw, list) and len(merged_raw) <= 20, 'invalid_merged_items')
         clean_items = []
         archived_norms = set()
         for item in items:
@@ -525,26 +623,32 @@ class MemoryTidy:
                     and isinstance(item.get('lines'), list) and len(item['lines']) >= 1, 'invalid_archive_items')
             dedup_lines = []
             for ln in item['lines']:
-                require(isinstance(ln, str) and 1 <= len(ln.strip()) <= 500 and '\n' not in ln, 'invalid_archive_items')
+                require(isinstance(ln, str) and 1 <= len(ln.strip()) <= 4000 and '\n' not in ln, 'invalid_archive_items')
                 nl = norm_line(ln)
                 if nl not in archived_norms:
                     archived_norms.add(nl)
                     dedup_lines.append(ln.strip())
             if dedup_lines:
                 clean_items.append(dict(topic=item['topic'].strip(), lines=dedup_lines))
-        require(clean_items, 'invalid_archive_items')
-        final_text = attach_pointer(new_content, session['archive_file'], session['date_str'])
-        final_lines_norm = {norm_line(x) for x in final_text.splitlines() if x.strip()}
-        # Hard check 1: every whitelist / <!-- keep --> protected line must remain intact.
+        old_body, _ = strip_pointer(before_text)
+        new_body_raw, new_nl = strip_pointer(new_content)
+        # Hard check 1: every whitelist / <!-- keep --> protected line must remain protected (cannot escape keep block).
+        raw_after_prot = {norm_line(x) for x in protected_lines(new_body_raw, s['whitelist'])}
         for pl in protected_lines(before_text, s['whitelist']):
-            require(norm_line(pl) in final_lines_norm, 'protected_line_removed')
+            require(norm_line(pl) in raw_after_prot, 'protected_line_removed')
+        # Hard check 4 (run before attaching pointer so we know whether any archive/merge backup will be written).
+        clean_merged = verify_accounting(old_body, new_body_raw, clean_items, merged_raw, self.mem_dir)
+        require(clean_items or clean_merged or (len(old_body.splitlines()) > len(new_body_raw.splitlines())), 'invalid_archive_items')
+        will_archive = bool(clean_items or clean_merged)
+        final_text = (attach_pointer(new_content, session['archive_file'], session['date_str'])
+                      if will_archive else preserve_existing_pointer(new_body_raw, extract_pointer_block(before_text), new_nl))
+        final_lines_norm = {norm_line(x) for x in final_text.splitlines() if x.strip()}
         # Hard check 2: archived lines (len >= 12) must not also remain duplicated in MEMORY.md.
         for item in clean_items:
             for ln in item['lines']:
                 if len(norm_line(ln)) >= 12:
                     require(norm_line(ln) not in final_lines_norm, 'duplicate_in_both')
         # Hard check 3: single-pass shrink cap (<= max_shrink_pct, hard max 30%).
-        old_body, _ = strip_pointer(before_text)
         new_body, _ = strip_pointer(final_text)
         old_chars = max(1, len(old_body.strip()))
         new_chars = len(new_body.strip())
@@ -561,6 +665,7 @@ class MemoryTidy:
             archive_file=session['archive_file'],
             date_str=session['date_str'],
             archived_items=clean_items,
+            merged_items=clean_merged,
             archived_count=sum(len(i['lines']) for i in clean_items),
             old_bytes=len(before_raw),
             new_bytes=len(final_text.encode('utf8')),
@@ -604,6 +709,8 @@ if __name__ == '__main__':
         result = run(Path.home(), cmd, data)
     except Failure as exc:
         result = dict(status=exc.code)
+        if exc.detail is not None:
+            result['detail'] = exc.detail
     except Exception:
         result = dict(status='invalid_input_or_local_error')
-    print(json.dumps(result, ensure_ascii=False))
+    sys.stdout.buffer.write((json.dumps(result, ensure_ascii=False) + '\n').encode('utf-8'))

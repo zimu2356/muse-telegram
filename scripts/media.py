@@ -1,6 +1,7 @@
 """Small inbound cache, safe public link previews/checks, X/Twitter embeds, sticker conversion, and public photo fetch."""
 import concurrent.futures
 from html.parser import HTMLParser
+import http.client
 import io
 import ipaddress
 import json
@@ -9,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import tempfile
@@ -25,18 +27,21 @@ DOC_EXTS = {'.pdf', '.txt', '.md', '.json', '.csv', '.log', '.yaml', '.yml', '.x
 HOSTS = {'www.douyin.com', 'v.douyin.com', 'www.iesdouyin.com', 'm.douyin.com',
          'www.bilibili.com', 'm.bilibili.com', 'b23.tv', 'www.tiktok.com', 'vm.tiktok.com',
          'www.xiaohongshu.com', 'xhslink.com', 'www.youtube.com', 'youtu.be',
-         'x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'}
+         'x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com',
+         'fxtwitter.com', 'vxtwitter.com', 'fixupx.com', 'fixvx.com'}
 URL_RE = re.compile(r'https?://[^\s，。！？、<>“”"\'\)\]\}>]+')
 X_STATUS_RE = re.compile(
-    r'^https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/(?:i/(?:web/)?|[A-Za-z0-9_]{1,30}/)status/(\d{5,25})(?:[/?#].*)?$',
+    r'^https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|fixvx\.com)/(?:i/(?:web/)?|[A-Za-z0-9_]{1,30}/)status/(\d{5,25})(?:[/?#].*)?$',
     re.I,
 )
-PRIVATE_SUFFIXES = ('.local', '.internal', '.lan', '.home', '.arpa', '.localhost')
+PRIVATE_SUFFIXES = ('.local', '.internal', '.lan', '.home', '.arpa', '.localhost',
+                    '.localdomain', '.nip.io', '.sslip.io', '.xip.io', '.localtest.me', 'metadata.goog')
+MAX_DECODE_PIXELS = 25_000_000
 PROXY_RANGES = (
-    ipaddress.ip_network('198.18.0.0/15'),  # RFC 2544 / transparent proxy Fake-IP
-    ipaddress.ip_network('100.64.0.0/10'),  # RFC 6598 / CGNAT & cloud egress
+    ipaddress.ip_network('198.18.0.0/15'),  # RFC 2544 / transparent proxy IPv4 Fake-IP
+    ipaddress.ip_network('2001:2::/48'),    # RFC 5180 / transparent proxy IPv6 Fake-IP
 )
-USER_AGENT = 'Mozilla/5.0 (compatible; MuseTelegram/2.8.1)'
+USER_AGENT = 'Mozilla/5.0 (compatible; MuseTelegram/2.8.2)'
 CAPTION_COLORS = {
     'white': ('#FFFFFF', '#000000'),
     'yellow': ('#FFE600', '#000000'),
@@ -76,8 +81,10 @@ def safe_url(url, allow_http=False):
         if loc.scheme not in schemes or loc.username or loc.password:
             return False
         host = (loc.hostname or '').rstrip('.').lower()
+        tld = host.rsplit('.', 1)[-1] if '.' in host else ''
         if (not host or '.' not in host or host == 'localhost'
-                or any(host.endswith(suf) for suf in PRIVATE_SUFFIXES)
+                or not re.fullmatch(r'[a-z]{2,24}', tld)
+                or any(host == suf or host.endswith(suf) for suf in PRIVATE_SUFFIXES)
                 or not re.fullmatch(r'[a-z0-9.-]{3,253}', host)):
             return False
         try:
@@ -98,23 +105,67 @@ def has_proxy():
     return bool(proxies.get('https') or proxies.get('http') or proxies.get('all'))
 
 
-def is_public_host(host):
-    if has_proxy():
-        return True
+def _resolve_public_ips(host):
+    """Resolve host via local DNS and return validated public/Fake-IP list, [] if private/blocked, None if DNS fails."""
     try:
         infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-        if not infos:
-            return False
-        for info in infos:
-            ip = ipaddress.ip_address(info[4][0])
-            if ip.is_global:
-                continue
-            if any(ip in net for net in PROXY_RANGES):
-                continue
-            return False
-        return True
-    except Exception:
-        return False
+    except OSError:
+        return None
+    if not infos:
+        return []
+    ips = []
+    for info in infos:
+        ip_str = info[4][0]
+        ip = ipaddress.ip_address(ip_str)
+        if ip.is_global or any(ip in net for net in PROXY_RANGES):
+            if ip_str not in ips:
+                ips.append(ip_str)
+            continue
+        return []
+    return ips
+
+
+def is_public_host(host):
+    proxied = has_proxy() and not request.proxy_bypass(host)
+    ips = _resolve_public_ips(host)
+    if ips is None:
+        # Under an active proxy, allow remote proxy DNS resolution when local DNS cannot resolve
+        return proxied
+    return bool(ips)
+
+
+def _pinned_opener(pinned_ip):
+    """Build a direct urllib opener pinned to a validated IP (eliminates TTL=0 DNS Rebinding while keeping TLS SNI)."""
+    class PinnedHTTPConn(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = socket.create_connection((pinned_ip, self.port), self.timeout, self.source_address)
+            if self._tunnel_host:
+                self._tunnel()
+
+    class PinnedHTTPSConn(http.client.HTTPSConnection):
+        def connect(self):
+            raw_sock = socket.create_connection((pinned_ip, self.port), self.timeout, self.source_address)
+            if self._tunnel_host:
+                self.sock = raw_sock
+                self._tunnel()
+                server_hostname = self._tunnel_host
+            else:
+                server_hostname = self.host
+            ctx = self._context if getattr(self, '_context', None) is not None else ssl.create_default_context()
+            self.sock = ctx.wrap_socket(raw_sock, server_hostname=server_hostname)
+
+    class PinnedHTTPHandler(request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(PinnedHTTPConn, req)
+
+    class PinnedHTTPSHandler(request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(PinnedHTTPSConn, req, context=self._context)
+
+    return request.build_opener(
+        request.ProxyHandler({}), NoRedirect(),
+        PinnedHTTPHandler(), PinnedHTTPSHandler(context=ssl.create_default_context()),
+    )
 
 
 def extract_urls(text, limit=3):
@@ -176,15 +227,23 @@ class PlainText(HTMLParser):
 
 
 def open_public(url, method='GET', timeout=5, allow_http=False, max_redirects=4, accept=None):
-    opener = request.build_opener(NoRedirect())
+    proxy_opener = request.build_opener(NoRedirect())
     current = url
     for _ in range(max_redirects + 1):
         if not safe_url(current, allow_http=allow_http):
             raise Failure('unsafe_url')
         host = (parse.urlsplit(current).hostname or '').rstrip('.').lower()
-        if not is_public_host(host):
-            raise Failure('private_host')
-        quoted = parse.quote(current, safe=':/?=&%+-_.~#')
+        proxied = has_proxy() and not request.proxy_bypass(host)
+        if proxied:
+            if not is_public_host(host):
+                raise Failure('private_host')
+            opener = proxy_opener
+        else:
+            ips = _resolve_public_ips(host)
+            if not ips:
+                raise Failure('private_host')
+            opener = _pinned_opener(ips[0])
+        quoted = parse.quote(current, safe=":/?=&%+-_.~#@,;!*'()")
         req = request.Request(quoted, method=method, headers={
             'User-Agent': USER_AGENT,
             'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
@@ -229,11 +288,154 @@ def x_token(tweet_id):
     return re.sub(r'[0.]', '', out) or '1'
 
 
+def _x_variant_weight(v, url):
+    br = int(v.get('bitrate') or 0) if isinstance(v, dict) else 0
+    if br > 0:
+        return br
+    m = re.search(r'/(\d{2,4})x(\d{2,4})/', url or '')
+    return (int(m.group(1)) * int(m.group(2))) if m else 0
+
+
+def _extract_x_syndication_media(obj):
+    """Extract cover image URL, MP4 variants, gif flag, duration, and video-hint from X syndication JSON."""
+    if not isinstance(obj, dict):
+        return '', [], False, 0.0, False
+    for src in (obj, obj.get('quoted_tweet')):
+        if not isinstance(src, dict):
+            continue
+        img = ''
+        mp4s = []
+        is_gif = False
+        dur = 0.0
+        has_vid = False
+        photos = src.get('photos') or []
+        if photos and isinstance(photos[0], dict) and photos[0].get('url'):
+            img = str(photos[0]['url'])
+        for item in (src.get('mediaDetails') or []):
+            if not isinstance(item, dict):
+                continue
+            if not img and item.get('media_url_https'):
+                img = str(item['media_url_https'])
+            mtype = item.get('type') or ''
+            if mtype in ('video', 'animated_gif'):
+                has_vid = True
+                if mtype == 'animated_gif':
+                    is_gif = True
+                vinfo = item.get('video_info') or {}
+                if vinfo.get('duration_millis'):
+                    dur = max(dur, float(vinfo['duration_millis']) / 1000.0)
+                for v in (vinfo.get('variants') or []):
+                    if isinstance(v, dict) and v.get('content_type') == 'video/mp4' and safe_url(v.get('url', ''), allow_http=False):
+                        mp4s.append((_x_variant_weight(v, v['url']), v['url']))
+        top_vid = src.get('video') or {}
+        if isinstance(top_vid, dict) and top_vid:
+            has_vid = True
+            if not img and top_vid.get('poster'):
+                img = str(top_vid['poster'])
+            if top_vid.get('durationMs'):
+                dur = max(dur, float(top_vid['durationMs']) / 1000.0)
+            if top_vid.get('contentType') == 'gif':
+                is_gif = True
+            for v in (top_vid.get('variants') or []):
+                if isinstance(v, dict):
+                    ctype = v.get('type') or v.get('content_type') or ''
+                    vurl = v.get('src') or v.get('url') or ''
+                    if ctype == 'video/mp4' and safe_url(vurl, allow_http=False):
+                        mp4s.append((_x_variant_weight(v, vurl), vurl))
+        if not has_vid and any(tok in img for tok in ('/ext_tw_video_thumb/', '/amplify_video_thumb/', '/tweet_video_thumb/')):
+            has_vid = True
+        if img or mp4s or has_vid:
+            return img, mp4s, is_gif, dur, has_vid
+    return '', [], False, 0.0, False
+
+
+def _fetch_fxtwitter(tid):
+    """Read-only public JSON fallback via api.fxtwitter.com when X syndication omits video variants or fails."""
+    try:
+        fx_url = 'https://api.fxtwitter.com/status/%s' % tid
+        resp, _ = open_public(fx_url, timeout=5, allow_http=False, max_redirects=2, accept='application/json')
+        with resp:
+            data = json.loads(resp.read(262144).decode('utf-8', 'replace'))
+        tweet = data.get('tweet') if isinstance(data, dict) else None
+        if not isinstance(tweet, dict):
+            return None
+        author = tweet.get('author') or {}
+        name = (author.get('name') or '').strip()
+        handle = (author.get('screen_name') or '').strip()
+        title = ('%s (@%s)' % (name, handle)).strip() if (name and handle) else (name or ('@' + handle if handle else 'X'))
+        text = (tweet.get('text') or '').strip()
+        img, mp4s, is_gif, dur = '', [], False, 0.0
+        for src in (tweet, tweet.get('quote')):
+            if not isinstance(src, dict):
+                continue
+            media = src.get('media') or {}
+            if not isinstance(media, dict):
+                continue
+            for p in (media.get('photos') or []):
+                if isinstance(p, dict) and p.get('url') and not img:
+                    img = str(p['url'])
+            for v in (media.get('videos') or []):
+                if not isinstance(v, dict):
+                    continue
+                if not img and v.get('thumbnail_url'):
+                    img = str(v['thumbnail_url'])
+                if v.get('type') == 'gif':
+                    is_gif = True
+                if v.get('duration'):
+                    try:
+                        dur = max(dur, float(v['duration']))
+                    except Exception:
+                        pass
+                for vr in (v.get('variants') or []):
+                    if isinstance(vr, dict) and (vr.get('content_type') or '') == 'video/mp4' and safe_url(vr.get('url', ''), allow_http=False):
+                        mp4s.append((_x_variant_weight(vr, vr['url']), vr['url']))
+                if safe_url(v.get('url', ''), allow_http=False):
+                    mp4s.append((_x_variant_weight(v, v['url']), v['url']))
+            if img or mp4s:
+                break
+        return dict(title=title[:240], description=text[:350], cover_url=img, mp4s=mp4s, is_gif=is_gif, duration=dur)
+    except Exception:
+        return None
+
+
+def _order_mp4_variants(mp4s, prefer_mid=False):
+    dedup = {}
+    for w, u in (mp4s or []):
+        if u not in dedup or w > dedup[u]:
+            dedup[u] = w
+    items = [(w, u) for u, w in dedup.items()]
+    if not items:
+        return []
+    if prefer_mid:
+        # Prefer compact 480p-720p (~600-900kbps) for fast inbound preview downloads, fallback smaller then larger
+        items.sort(key=lambda x: (abs((x[0] or 500000) - 700000), x[0]))
+    else:
+        # Prefer crispest quality first, falling back to smaller variants if >20 MiB
+        items.sort(key=lambda x: x[0], reverse=True)
+    return [u for _, u in items]
+
+
+def _download_x_video_bytes(mp4s, prefer_mid=False, timeout=14):
+    for cand in _order_mp4_variants(mp4s, prefer_mid=prefer_mid)[:3]:
+        try:
+            resp, _ = open_public(cand, method='GET', timeout=timeout, allow_http=False, max_redirects=3,
+                                  accept='video/mp4,*/*;q=0.8')
+            with resp:
+                data = resp.read(VIDEO_LIMIT + 1)
+            if data and len(data) <= VIDEO_LIMIT and data[4:8] == b'ftyp':
+                return data
+        except Exception:
+            continue
+    return None
+
+
 def x_preview(url, folder=None, mid=None):
     tid = x_status_id(url)
     if not tid:
         return None
-    # 1. Official X syndication endpoint (returns author, text, and pbs.twimg.com media)
+    info = {}
+    img, mp4s, is_gif, dur, has_vid_hint = '', [], False, 0.0, False
+    # 1. Official X syndication endpoint (author, text, photos, and video/gif MP4 variants)
     try:
         syn_url = 'https://cdn.syndication.twimg.com/tweet-result?id=%s&lang=zh&token=%s' % (tid, x_token(tid))
         resp, _ = open_public(syn_url, timeout=5, allow_http=False, max_redirects=2, accept='application/json')
@@ -244,26 +446,50 @@ def x_preview(url, folder=None, mid=None):
             name = (user.get('name') or '').strip()
             handle = (user.get('screen_name') or '').strip()
             title = ('%s (@%s)' % (name, handle)).strip() if (name and handle) else (name or ('@' + handle if handle else 'X'))
-            info = {'title': title[:240]}
+            info['title'] = title[:240]
             text = (data.get('text') or '').strip()
             if text:
                 info['description'] = text[:350]
-            img = ''
-            photos = data.get('photos') or []
-            if photos and isinstance(photos[0], dict) and photos[0].get('url'):
-                img = photos[0]['url']
-            else:
-                for item in (data.get('mediaDetails') or []):
-                    if isinstance(item, dict) and item.get('media_url_https'):
-                        img = item['media_url_https']
-                        break
-            if img.startswith('https://') and len(img) <= 1600:
-                info['cover_url'] = img
-                cover(info, folder, mid)
-            return {'status': 'public_metadata_only', 'final_url': url, **info}
+            img, mp4s, is_gif, dur, has_vid_hint = _extract_x_syndication_media(data)
     except Exception:
         pass
-    # 2. Official X oEmbed fallback (returns author and tweet text)
+    # 2. Public JSON fallback via api.fxtwitter.com when syndication failed, omitted media, or returned a video thumb without MP4 variants
+    if not info or (not img and not mp4s) or (has_vid_hint and not mp4s):
+        fx = _fetch_fxtwitter(tid)
+        if fx:
+            if not info.get('title') and fx.get('title'):
+                info['title'] = fx['title']
+            if not info.get('description') and fx.get('description'):
+                info['description'] = fx['description']
+            if not img and fx.get('cover_url'):
+                img = fx['cover_url']
+            if not mp4s and fx.get('mp4s'):
+                mp4s = fx['mp4s']
+                is_gif = fx.get('is_gif', False)
+                dur = fx.get('duration', 0.0)
+    if info:
+        if img.startswith('https://') and len(img) <= 1600:
+            info['cover_url'] = img
+            cover(info, folder, mid)
+        if mp4s:
+            info['has_video'] = True
+            if is_gif:
+                info['video_mute'] = True
+            if dur > 0:
+                info['duration'] = int(round(dur))
+            if folder is not None and mid is not None:
+                vdata = _download_x_video_bytes(mp4s, prefer_mid=True, timeout=12)
+                if vdata:
+                    vpath = folder / ('in-xvid-' + str(int(mid)) + '.mp4')
+                    tmp = vpath.with_suffix('.part')
+                    tmp.write_bytes(vdata)
+                    tmp.replace(vpath)
+                    info['local_video'] = str(vpath)
+                    sheet = extract_video_sheet(vpath, folder / ('in-xvid-' + str(int(mid)) + '-sheet.jpg'), info.get('duration', 0))
+                    if sheet:
+                        info['local_sheet'] = sheet
+        return {'status': 'public_metadata_only', 'final_url': url, **info}
+    # 3. Official X oEmbed fallback (returns author and tweet text)
     try:
         oem_url = 'https://publish.x.com/oembed?url=%s&omit_script=true' % parse.quote(url, safe='')
         resp, _ = open_public(oem_url, timeout=5, allow_http=False, max_redirects=2, accept='application/json')
@@ -510,8 +736,10 @@ def normalize_animation(data):
         if is_anim_webp:
             try:
                 from PIL import Image  # type: ignore
+                Image.MAX_IMAGE_PIXELS = MAX_DECODE_PIXELS
                 with Image.open(io.BytesIO(data)) as im:
-                    if getattr(im, 'is_animated', False) and getattr(im, 'n_frames', 1) > 1:
+                    if (getattr(im, 'is_animated', False) and 1 < getattr(im, 'n_frames', 1) <= 180
+                            and im.width * im.height <= 4_000_000):
                         buf = io.BytesIO()
                         im.save(buf, format='GIF', save_all=True, loop=0)
                         out = buf.getvalue()
@@ -522,36 +750,72 @@ def normalize_animation(data):
     raise Failure('gif_format')
 
 
+def fetch_video(url):
+    """Fetch a public HTTPS video (X/Twitter status video or direct MP4/WebM URL), <=20 MiB."""
+    if not safe_url(url, allow_http=False):
+        raise Failure('video_url_invalid')
+    tid = x_status_id(url)
+    if tid:
+        mp4s = []
+        try:
+            syn_url = 'https://cdn.syndication.twimg.com/tweet-result?id=%s&lang=zh&token=%s' % (tid, x_token(tid))
+            resp, _ = open_public(syn_url, timeout=6, allow_http=False, max_redirects=2, accept='application/json')
+            with resp:
+                obj = json.loads(resp.read(262144).decode('utf-8', 'replace'))
+            _, mp4s, _, _, _ = _extract_x_syndication_media(obj)
+        except Exception:
+            pass
+        if not mp4s:
+            fx = _fetch_fxtwitter(tid)
+            if fx and fx.get('mp4s'):
+                mp4s = fx['mp4s']
+        if not mp4s:
+            raise Failure('video_not_found')
+        data = _download_x_video_bytes(mp4s, prefer_mid=False, timeout=16)
+        if not data:
+            raise Failure('video_size')
+        return '.mp4', data
+    try:
+        resp, _ = open_public(url, method='GET', timeout=16, allow_http=False, max_redirects=4,
+                              accept='video/mp4,video/webm,*/*;q=0.8')
+        with resp:
+            data = resp.read(VIDEO_LIMIT + 1)
+    except Failure:
+        raise
+    except Exception:
+        raise Failure('video_fetch_failed') from None
+    if not data or len(data) > VIDEO_LIMIT:
+        raise Failure('video_size')
+    ext = '.mp4' if data[4:8] == b'ftyp' else extension(data)
+    if ext not in ('.mp4', '.webm'):
+        raise Failure('video_format')
+    return ext, data
+
+
 def fetch_animation(url):
     """Fetch a public HTTPS animation (GIF/MP4/WebM/animated WebP, Tenor/Giphy/X pages), <=20 MiB."""
     if not safe_url(url, allow_http=False):
         raise Failure('gif_url_invalid')
     tid = x_status_id(url)
     if tid:
+        mp4s = []
         try:
             syn_url = 'https://cdn.syndication.twimg.com/tweet-result?id=%s&lang=zh&token=%s' % (tid, x_token(tid))
             resp, _ = open_public(syn_url, timeout=6, allow_http=False, max_redirects=2, accept='application/json')
             with resp:
                 obj = json.loads(resp.read(262144).decode('utf-8', 'replace'))
-            mp4s = []
-            for item in (obj.get('mediaDetails') or []):
-                if isinstance(item, dict) and item.get('type') in ('animated_gif', 'video'):
-                    for v in ((item.get('video_info') or {}).get('variants') or []):
-                        if isinstance(v, dict) and v.get('content_type') == 'video/mp4' and safe_url(v.get('url', ''), allow_http=False):
-                            mp4s.append((int(v.get('bitrate') or 0), v['url']))
-            top_vid = obj.get('video') or {}
-            if isinstance(top_vid, dict):
-                for v in (top_vid.get('variants') or []):
-                    if isinstance(v, dict):
-                        ctype = v.get('type') or v.get('content_type') or ''
-                        vurl = v.get('src') or v.get('url') or ''
-                        if ctype == 'video/mp4' and safe_url(vurl, allow_http=False):
-                            mp4s.append((int(v.get('bitrate') or 0), vurl))
-            if mp4s:
-                mp4s.sort(key=lambda x: x[0], reverse=True)
-                url = mp4s[0][1]
+            _, mp4s, _, _, _ = _extract_x_syndication_media(obj)
         except Exception:
             pass
+        if not mp4s:
+            fx = _fetch_fxtwitter(tid)
+            if fx and fx.get('mp4s'):
+                mp4s = fx['mp4s']
+        if mp4s:
+            xdata = _download_x_video_bytes(mp4s, prefer_mid=False, timeout=14)
+            if xdata:
+                return '.mp4', xdata
+            raise Failure('gif_size')
     anim_accept = 'image/gif,video/mp4,video/webm,image/webp,*/*;q=0.8'
     try:
         resp, final_url = open_public(url, method='GET', timeout=12, allow_http=False, max_redirects=4, accept=anim_accept)
@@ -746,7 +1010,7 @@ def wrap_meme_text(raw, max_units=16):
 
 def escape_drawtext_path(p):
     s = str(p).replace('\\', '/')
-    for ch in (':', "'", ',', ';', '[', ']'):
+    for ch in (':', "'", ',', ';', '[', ']', '=', ' '):
         s = s.replace(ch, '\\' + ch)
     return s
 
@@ -769,6 +1033,8 @@ def to_sticker_webp(data, crop='fit', caption_top='', caption_bottom='', caption
             raise Failure('sticker_font_missing')
     fill_hex, border_hex = CAPTION_COLORS[caption_color]
     w, h = image_dimensions(data)
+    if w * h > MAX_DECODE_PIXELS:
+        raise Failure('photo_format')
     if (not has_caption and ext == '.webp' and crop == 'fit'
             and len(data) <= STICKER_LIMIT and w > 0 and h > 0 and max(w, h) <= 512):
         return data, w, h
@@ -808,7 +1074,7 @@ def to_sticker_webp(data, crop='fit', caption_top='', caption_bottom='', caption
                     bf.write_text(bot_txt, 'utf-8')
                     vf_parts.append(
                         'drawtext=fontfile=%s:textfile=%s:expansion=none:fontcolor=%s:fontsize=%d:'
-                        'borderw=4:bordercolor=%s:line_spacing=6:x=(w-text_w)/2:y=h-text_h-16'
+                        'borderw=4:bordercolor=%s:line_spacing=6:x=(w-text_w)/2:y=h-text_h-48'
                         % (ff_font, escape_drawtext_path(bf), fill_hex, bot_sz, border_hex)
                     )
             vf = ','.join(vf_parts)
@@ -850,7 +1116,10 @@ def to_sticker_webp(data, crop='fit', caption_top='', caption_bottom='', caption
                     too_large = True
     try:
         from PIL import Image, ImageDraw, ImageFont  # type: ignore
+        Image.MAX_IMAGE_PIXELS = MAX_DECODE_PIXELS
         with Image.open(io.BytesIO(data)) as im:
+            if im.width * im.height > MAX_DECODE_PIXELS:
+                raise Failure('photo_format')
             im = im.convert('RGBA' if im.mode in ('RGBA', 'LA', 'P') else 'RGB')
             iw, ih = im.size
             if crop == 'square':
@@ -874,7 +1143,7 @@ def to_sticker_webp(data, crop='fit', caption_top='', caption_bottom='', caption
                     fnt = ImageFont.truetype(str(font), bot_sz)
                     bbox = draw.multiline_textbbox((0, 0), bot_txt, font=fnt, spacing=6, stroke_width=4, align='center')
                     tx = max(8, (target[0] - (bbox[2] - bbox[0])) // 2)
-                    ty = max(14, target[1] - (bbox[3] - bbox[1]) - 16)
+                    ty = max(14, target[1] - (bbox[3] - bbox[1]) - 48)
                     draw.multiline_text((tx, ty), bot_txt, font=fnt, fill=fill_hex,
                                         stroke_width=4, stroke_fill=border_hex, spacing=6, align='center')
             for q in (85, 72, 58, 45):
@@ -1091,11 +1360,21 @@ def download(api, folder, row, file_id, size):
 
 
 def prune(folder):
-    files = sorted((f for f in folder.glob('in-*') if f.is_file()),
-                   key=lambda f: f.stat().st_mtime, reverse=True)
-    for i, f in enumerate(files):
-        if i >= 48 or f.stat().st_mtime < time.time() - 1800:
-            f.unlink(missing_ok=True)
+    items = []
+    for f in folder.glob('in-*'):
+        try:
+            if f.is_file():
+                items.append((f.stat().st_mtime, f))
+        except OSError:
+            continue
+    items.sort(key=lambda x: x[0], reverse=True)
+    cutoff = time.time() - 1800
+    for i, (mt, f) in enumerate(items):
+        if i >= 48 or mt < cutoff:
+            try:
+                f.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def enrich(api, folder, rows, previews, root=None):
@@ -1115,7 +1394,7 @@ def enrich(api, folder, rows, previews, root=None):
                     jobs.append((row, 'local', pool.submit(download, api, folder, row, fid, size)))
                 else:
                     row['local'] = 'batch_limit'
-            if previews and not row['bot'] and links < 2:
+            if previews and links < 2:
                 url = next((u for u in row.get('links', []) if safe_url(u)), None)
                 if url:
                     links += 1
@@ -1159,17 +1438,25 @@ def enrich(api, folder, rows, previews, root=None):
             stt_jobs = []
             for row in rows:
                 local = row.get('local', '')
-                if not (local and Path(local).is_file()):
-                    continue
-                if row.get('kind') in ('voice', 'audio'):
-                    stt_jobs.append((row, False, pool.submit(transcribe, root, Path(local))))
-                elif row.get('kind') == 'video' and not row.get('mute'):
-                    stt_jobs.append((row, True, pool.submit(transcribe_video, Path(local))))
-            for row, silent_ok, future in stt_jobs:
+                if local and Path(local).is_file():
+                    if row.get('kind') in ('voice', 'audio'):
+                        stt_jobs.append((row, None, False, pool.submit(transcribe, root, Path(local))))
+                        continue
+                    if row.get('kind') == 'video' and not row.get('mute'):
+                        stt_jobs.append((row, None, True, pool.submit(transcribe_video, Path(local))))
+                        continue
+                pv = row.get('preview')
+                if isinstance(pv, dict) and pv.get('local_video') and not pv.get('video_mute') and Path(pv['local_video']).is_file():
+                    stt_jobs.append((row, pv, True, pool.submit(transcribe_video, Path(pv['local_video']))))
+            for row, pv_target, silent_ok, future in stt_jobs:
                 try:
                     text = future.result()
                     if text:
-                        row['transcript'] = text
+                        if pv_target is not None:
+                            pv_target['transcript'] = text
+                            row.setdefault('transcript', text)
+                        else:
+                            row['transcript'] = text
                 except Failure as ex:
                     if not silent_ok:
                         row['transcript_status'] = str(ex.code)

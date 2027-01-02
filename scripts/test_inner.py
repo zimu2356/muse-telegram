@@ -230,12 +230,12 @@ class InnerTests(unittest.TestCase):
         # Self-paced next_wait consumed one-shot; day vs late-night idle_span
         inner.run(self.root, 'think', {'text': '等十分钟看回不回', 'next_wait': 12}, now=t_day)
         self.assertEqual(idle_span(self.root, now=t_day + 60), 720)
-        # Second call falls back to daytime 1500..3000s
+        # Second call falls back to daytime 600..1320s (10..22 min default)
         day_s = idle_span(self.root, now=t_day + 60)
-        self.assertTrue(1500 <= day_s <= 3000)
-        # Late night (03:30 CST) stretches to 2880..3000s
+        self.assertTrue(600 <= day_s <= 1320)
+        # Late night (03:30 CST) stretches to 2700..3000s (45..50 min)
         night_s = idle_span(self.root, now=t_night)
-        self.assertTrue(2880 <= night_s <= 3000)
+        self.assertTrue(2700 <= night_s <= 3000)
 
     def test_associative_recall_memory_spark_and_owner_rhythm(self):
         from group import append_history, owner_usually_active_now
@@ -308,6 +308,169 @@ class InnerTests(unittest.TestCase):
         self.assertIsNotNone(growth_proposal_info(self.root, mark_daytime=True, now=d1))
         self.assertIsNone(growth_proposal_info(self.root, mark_daytime=True, now=d1 + 3600))
         self.assertIsNotNone(growth_proposal_info(self.root, mark_daytime=True, now=d2))
+
+    def test_group_scope_isolation_strict_dates_and_cache(self):
+        # GPT #2 exact repro: 2018 old diary + 2018 archive + recent private/untagged + missing-source + other group
+        ws_home = Path(self.tmp.name) / 'iso_home'
+        ws_root = ws_home / 'workspace' / 'muse-telegram-data'
+        ws_root.mkdir(parents=True)
+        ddir = ws_root / 'inner' / 'diary'
+        ddir.mkdir(parents=True)
+        adir = ws_home / 'memory'
+        adir.mkdir(parents=True)
+
+        t_now = ts(2027, 7, 10, 15, 0)
+        # 2018 stale files (even if tagged [群:-100], date filter rejects them!)
+        (ddir / '2018-10-01.md').write_text('- [10:00] 私人记录：月亮灯在床头\n- [10:05] [群:-100] 旧年月亮灯\n', 'utf8')
+        (adir / 'archive-2018-10.md').write_text('# 归档\n- 月亮灯是2018年的私人备忘\n- [群:-100] 2018旧群月亮灯\n', 'utf8')
+        # Recent 2027-07 files, but private/untagged or tagged for DIFFERENT group (-200)
+        (ddir / '2027-07-10.md').write_text(
+            '- [09:00] 私人日记里的月亮灯密码不能发群\n'
+            '- [09:10] [私聊] 月亮灯只在私聊说过\n'
+            '- [09:20] [群:-200] 别的群讨论过月亮灯\n', 'utf8',
+        )
+        (adir / 'archive-2027-07.md').write_text('# 归档\n- 私人归档里的月亮灯笔记\n', 'utf8')
+        # Legacy inner.json lore & bond with MISSING scope (来源缺失)
+        (ws_root / 'inner.json').write_text(json.dumps({
+            'lore': [{'id': 'lr-legacy', 'text': '缺失来源的月亮灯旧梗', 'at': int(t_now)}],
+            'bonds': {'某人': {'text': '缺失来源的月亮灯印象', 'at': int(t_now), 'expires_at': int(t_now + 3600)}},
+        }, ensure_ascii=False), 'utf8')
+
+        c = Clock()
+        c.t = t_now
+        api = MockBot(c)
+        g = Group(ws_root, api, clock=c, delay=lambda lo, hi: 0)
+        g.setup(dict(chat_id=-100, names=['小蓝'], min_seconds=0, max_seconds=0))
+
+        # 1. Group wait() asks "月亮灯是什么？" -> ZERO recalled items leak into group context!
+        api.receive('月亮灯是什么？')
+        v = g.wait(30)
+        self.assertNotIn('recalled', v)
+        self.assertEqual(g.decide(dict(ticket=v['ticket'], skip=True))['status'], 'skipped')
+
+        # 2. Group memory_spark (prob=1.0) also returns None for private/2018/missing-source/other-group items!
+        self.assertIsNone(inner.memory_spark(
+            ws_root, now=t_now,
+            saved_items=[{'id': 'pic-priv', 'note': '私人月亮灯照片', 'scope': 'private'},
+                         {'id': 'pic-unk', 'note': '缺失来源月亮灯照片'},
+                         {'id': 'pic-other', 'note': '别的群月亮灯', 'scope': 'group', 'chat_id': -200}],
+            prob=1.0, group_only=True, chat_id=-100,
+        ))
+
+        # 3. Private chat recall (group_only=False) STILL rejects 2018 files, while recalling 2027 private diary & archive!
+        priv_hits = inner.recall(ws_root, ['月亮灯是什么？'], now=t_now, limit=10, group_only=False)
+        self.assertFalse(any('2018' in h for h in priv_hits))
+        self.assertTrue(any('私人日记里的月亮灯' in h for h in priv_hits))
+        self.assertTrue(any('[归档 2027-07]' in h and '月亮灯' in h for h in priv_hits))
+
+        # 4. Explicitly group-scoped (-100) diary + archive + saved item DO surface in group -100, not in -200!
+        inner.run(ws_root, 'diary-write', {'text': '群里大家一起挑了盏暖黄色月亮灯', 'scope': 'group', 'chat_id': -100}, now=t_now)
+        grp_hits = inner.recall(ws_root, ['月亮灯是什么？'], now=t_now, group_only=True, chat_id=-100)
+        self.assertTrue(any('暖黄色月亮灯' in h for h in grp_hits))
+        self.assertEqual(inner.recall(ws_root, ['月亮灯是什么？'], now=t_now, group_only=True, chat_id=-200),
+                         ['[日记 07-10] 别的群讨论过月亮灯'])
+        grp_spark = inner.memory_spark(
+            ws_root, now=t_now,
+            saved_items=[{'id': 'pic-grp', 'note': '群里存的月亮灯图', 'scope': 'group', 'chat_id': -100}],
+            prob=1.0, group_only=True, chat_id=-100,
+        )
+        self.assertIsNotNone(grp_spark)
+
+        # 5. Cross-year, cross-month, sparse diary, and future date boundary tests (now = 2027-01-03 12:00 CST)
+        yr_home = Path(self.tmp.name) / 'yr_home'
+        yr_root = yr_home / 'workspace' / 'muse-telegram-data'
+        yr_ddir = yr_root / 'inner' / 'diary'
+        yr_adir = yr_home / 'memory'
+        yr_ddir.mkdir(parents=True)
+        yr_adir.mkdir(parents=True)
+        t_jan3 = ts(2027, 1, 3, 12, 0)
+        (yr_ddir / '2026-12-21.md').write_text('- [20:00] [群] 跨年近窗星云灯\n', 'utf8')   # 13 days ago -> IN
+        (yr_ddir / '2026-12-20.md').write_text('- [20:00] [群] 超窗边界极光盒\n', 'utf8')   # 14 days ago -> OUT
+        (yr_ddir / '2027-01-04.md').write_text('- [20:00] [群] 未来日期时光机\n', 'utf8')   # future -> OUT
+        (yr_ddir / '2025-05-01.md').write_text('- [20:00] [群] 稀疏远古纸风车\n', 'utf8')   # sparse old -> OUT
+        (yr_adir / 'archive-2026-11.md').write_text('- [群] 隔两月热可可配方\n', 'utf8')   # dist 2 -> IN
+        (yr_adir / 'archive-2026-10.md').write_text('- [群] 隔三月抹茶霜降\n', 'utf8')     # dist 3 -> OUT
+        self.assertTrue(any('星云灯' in h for h in inner.recall(yr_root, ['星云灯好看吗'], now=t_jan3, group_only=True)))
+        self.assertEqual(inner.recall(yr_root, ['极光盒好看吗'], now=t_jan3, group_only=True), [])
+        self.assertEqual(inner.recall(yr_root, ['时光机在哪'], now=t_jan3, group_only=True), [])
+        self.assertEqual(inner.recall(yr_root, ['纸风车在哪'], now=t_jan3, group_only=True), [])
+        self.assertTrue(any('热可可配方' in h for h in inner.recall(yr_root, ['热可可配方是什么'], now=t_jan3, group_only=True)))
+        self.assertEqual(inner.recall(yr_root, ['抹茶霜降是什么'], now=t_jan3, group_only=True), [])
+
+        # 6. mtime cache hit verified + immediate invalidation on diary-write
+        before_hits = inner._FILE_CACHE_STATS['hits']
+        inner.recall(yr_root, ['星云灯'], now=t_jan3, group_only=True)
+        self.assertGreater(inner._FILE_CACHE_STATS['hits'], before_hits)
+        inner.run(yr_root, 'diary-write', {'text': '刚新写的琥珀挂件', 'scope': 'group'}, now=t_jan3)
+        self.assertTrue(any('琥珀挂件' in h for h in inner.recall(yr_root, ['琥珀挂件在哪'], now=t_jan3, group_only=True)))
+
+    def test_peek_isolation_open_loops_recall_cli_and_noise_filters(self):
+        t0 = ts(2027, 8, 1, 10, 0)
+        c = Clock()
+        c.t = t0
+        api = MockBot(c)
+        g = Group(self.root, api, clock=c, delay=lambda lo, hi: 0)
+        g.setup(dict(chat_id=-100, names=['小蓝'], min_seconds=0, max_seconds=0))
+
+        # 1. Reviewer 1 exact repro: private focus and -200 focus MUST NOT leak into -100 idle!
+        inner.run(self.root, 'focus', {'add': 'private-note'}, now=t0)  # default scope='private'
+        inner.run(self.root, 'focus', {'add': 'other-group', 'scope': 'group', 'chat_id': -200}, now=t0)
+        idle1 = g.wait(5)
+        self.assertEqual(idle1['status'], 'idle')
+        self.assertNotIn('focus', idle1)
+        # Adding a -100 focus shows ONLY -100 focus in group -100
+        inner.run(self.root, 'focus', {'add': 'this-group', 'scope': 'group', 'chat_id': -100}, now=t0)
+        idle2 = g.wait(5)
+        self.assertEqual(idle2.get('focus'), ['this-group'])
+
+        # 2. Private mood/thought opt-in stays hidden in group peek, visible in private peek
+        inner.run(self.root, 'mood', {'text': '私密小情绪', 'scope': 'private'}, now=t0)
+        self.assertNotIn('my_mood', inner.peek(self.root, now=t0, group_only=True, chat_id=-100))
+        self.assertIn('私密小情绪', inner.peek(self.root, now=t0, group_only=False)['my_mood'])
+
+        # 3. open_loops: hidden before due_at, surfaced in idle once due, group-scoped, recalled & dismissable!
+        lp = inner.run(self.root, 'loop-add', {
+            'text': '问问今天面试结果怎么样', 'about': '主人', 'after_hours': 6, 'days': 3,
+            'scope': 'group', 'chat_id': -100,
+        }, now=t0)
+        self.assertEqual(lp['status'], 'ok')
+        # Before due_at (+1h): hidden in idle
+        self.assertNotIn('open_loops', inner.peek(self.root, now=t0 + 3600, include_idle=True, group_only=True, chat_id=-100))
+        # After due_at (+7h): surfaced for -100, hidden for -200
+        p_due = inner.peek(self.root, now=t0 + 7 * 3600, include_idle=True, group_only=True, chat_id=-100)
+        self.assertTrue(any('面试结果' in x and '主人' in x for x in p_due.get('open_loops', [])))
+        self.assertNotIn('open_loops', inner.peek(self.root, now=t0 + 7 * 3600, include_idle=True, group_only=True, chat_id=-200))
+        # Keyword recall also finds open_loop
+        self.assertTrue(any('[记挂]' in x for x in inner.recall(self.root, ['面试顺不顺利'], now=t0 + 7 * 3600, group_only=True, chat_id=-100)))
+        # loop-done removes it cleanly
+        self.assertEqual(inner.run(self.root, 'loop-done', {'text': '面试'}, now=t0 + 7 * 3600)['removed'], 1)
+
+        # 4. Date-prefixed [群] tag + noise filters (filler trigrams, URL stripping, ASCII word boundaries) + recall CLI
+        ws_home = Path(self.tmp.name) / 'nf_home'
+        ws_root = ws_home / 'workspace' / 'muse-telegram-data'
+        ddir = ws_root / 'inner' / 'diary'
+        adir = ws_home / 'memory'
+        ddir.mkdir(parents=True)
+        adir.mkdir(parents=True)
+        (adir / 'archive-2027-08.md').write_text('- 2027-08-01 [群:-100] 大家约好周末吃炭火烤肉\n', 'utf8')
+        (ddir / '2027-08-01.md').write_text(
+            '- [12:00] [群:-100] 我今天真的不知道是不是好喜欢那个education讲座\n'
+            '- [12:05] [群:-100] 小猫cat晒太阳很乖\n', 'utf8',
+        )
+        # Date-prefixed [群:-100] archive line IS recalled
+        self.assertTrue(any('炭火烤肉' in x for x in inner.recall(ws_root, ['周末想吃烤肉'], now=t0, group_only=True, chat_id=-100)))
+        # Filler trigrams do NOT trigger false positives
+        self.assertEqual(inner.recall(ws_root, ['我今天不知道是不是好喜欢呀'], now=t0, group_only=True, chat_id=-100), [])
+        # URLs stripped before tokenizing -> 'cat' inside URL does NOT false-trigger diary
+        self.assertEqual(inner.recall(ws_root, ['看链接 https://x.com/cat/status/123456'], now=t0, group_only=True, chat_id=-100), [])
+        # ASCII word-boundary matching: 'cat' does NOT match 'education', DOES match 'cat'
+        self.assertEqual(inner.recall(ws_root, ['education'], now=t0, group_only=True, chat_id=-100),
+                         ['[日记 08-01] 我今天真的不知道是不是好喜欢那个education讲座'])
+        self.assertFalse(any('education' in x for x in inner.recall(ws_root, ['cute cat'], now=t0, group_only=True, chat_id=-100)))
+        # recall CLI command works directly for private chat
+        r_cli = inner.run(ws_root, 'recall', {'query': '炭火烤肉', 'scope': 'all'}, now=t0)
+        self.assertEqual(r_cli['status'], 'ok')
+        self.assertGreaterEqual(r_cli['count'], 1)
 
 
 if __name__ == '__main__':

@@ -9,8 +9,8 @@ from urllib import error, request, parse
 
 
 class Failure(Exception):
-    def __init__(self, code, retry=0):
-        self.code, self.retry = code, retry
+    def __init__(self, code, retry=0, detail=None):
+        self.code, self.retry, self.detail = code, retry, detail
         super().__init__(code)
 
 

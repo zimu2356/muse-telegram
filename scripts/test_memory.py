@@ -1,5 +1,6 @@
 """Local isolated MEMORY.md tidy & archive tests, no network and no real profiles."""
 import datetime as dt
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -174,9 +175,11 @@ class MemoryTidyTests(unittest.TestCase):
     def test_v28_free_idle_hints_search_5day_cooldown_and_preserve_appended(self):
         # 1. Unused free=True idle ticket in state.json does NOT trigger defer_busy
         m.write_json(self.base / 'state.json', {'bot': 110, 'chat': -20, 'turn': {'ticket': 't', 'free': True}})
-        # Add a duplicate line + debug line to verify begin hints pre-scan
+        # Add a duplicate line + long paragraph (>500 chars) + debug line to verify begin hints & long-line archival
         dup = '- 2026-12-10 重复记录测试行内容一模一样'
-        self.mem.write_text(self.mem.read_text('utf8') + dup + '\n' + dup + '\n', 'utf8')
+        long_stale = '- 2026-12-01 ' + ('旧版长段落排障' * 90)
+        extra_keep = [f'- 保留长段记忆补充说明编号{k}，用于保证单次归档瘦身比例不超过安全上限。' for k in range(25)]
+        self.mem.write_text(self.mem.read_text('utf8') + '\n'.join(extra_keep) + '\n' + dup + '\n' + dup + '\n' + long_stale + '\n', 'utf8')
         beg = self.runm('begin')
         self.assertEqual(beg['status'], 'ready')
         self.assertIn(dup, beg['hints']['duplicate_lines'])
@@ -184,9 +187,9 @@ class MemoryTidyTests(unittest.TestCase):
         self.assertGreaterEqual(beg['hints']['old_dated_count'], 1)
 
         # 2. Propose, then platform appends a brand-new line at bottom -> preserve_appended=True keeps it!
-        new_text = '\n'.join(self.core_lines + self.body_lines + [dup]) + '\n'
+        new_text = '\n'.join(self.core_lines + self.body_lines + extra_keep + [dup]) + '\n'
         prop = self.runm('propose', ticket=beg['ticket'], summary='清理重复与排障流水',
-                         new_content=new_text, archived_items=[dict(topic='旧插件调试', lines=self.stale_lines)])
+                         new_content=new_text, archived_items=[dict(topic='旧插件调试', lines=self.stale_lines + [long_stale])])
         pid = prop['proposal']['id']
         self.mem.write_text(self.mem.read_text('utf8') + '- 2027-01-03 早上新记的一句重要约会\n', 'utf8')
         st = self.runm('status')
@@ -212,6 +215,155 @@ class MemoryTidyTests(unittest.TestCase):
         # 4. 5-day cooldown: applying on Sunday afternoon still allows next Sunday 04:30 (6.5 days later)!
         self.clock += int(6.5 * m.DAY)
         self.assertEqual(self.runm('begin')['status'], 'ready')
+
+    def test_accounting_and_stale_growth_session(self):
+        # 1. GPT #1: removing 3 stale lines while archiving only 1 -> rejected with unaccounted_removed & detail!
+        self.runm('enable')
+        b = self.runm('begin')
+        self.assertEqual(b['status'], 'ready')
+        orig = self.mem.read_text('utf8')
+        new_body = orig
+        for ln in self.stale_lines:
+            new_body = new_body.replace(ln + '\n', '')
+        with self.assertRaises(m.Failure) as cm:
+            self.runm('propose', ticket=b['ticket'], summary='漏归档两条',
+                      new_content=new_body,
+                      archived_items=[dict(topic='漏掉两行', lines=self.stale_lines[:1])])
+        self.assertEqual(cm.exception.code, 'unaccounted_removed')
+        self.assertEqual(len(cm.exception.detail), 2)
+        self.assertEqual(cm.exception.detail, self.stale_lines[1:])
+
+        # 2. Reverse check: fabricated archive line not in MEMORY.md -> archive_source_missing!
+        with self.assertRaises(m.Failure) as cm2:
+            self.runm('propose', ticket=b['ticket'], summary='编造归档',
+                      new_content=new_body,
+                      archived_items=[dict(topic='伪造', lines=self.stale_lines + ['- 根本不存在的假记录行'])])
+        self.assertEqual(cm2.exception.code, 'archive_source_missing')
+        self.assertIn('根本不存在', cm2.exception.detail[0])
+
+        # 3. apply() itself re-verifies accounting (blocks tampered/legacy incomplete proposal before disk write!)
+        ok_p = self.runm('propose', ticket=b['ticket'], summary='正常提案',
+                         new_content=new_body,
+                         archived_items=[dict(topic='正常归档', lines=self.stale_lines)])
+        st_file = self.base / 'memory-tidy' / 'state.json'
+        st_data = json.loads(st_file.read_text('utf8'))
+        st_data['proposal']['archived_items'] = [dict(topic='被截断', lines=self.stale_lines[:1])]
+        st_file.write_text(json.dumps(st_data, ensure_ascii=False), 'utf8')
+        with self.assertRaises(m.Failure) as cm3:
+            self.runm('apply', proposal_id=ok_p['proposal']['id'], reviewed=True)
+        self.assertEqual(cm3.exception.code, 'unaccounted_removed')
+        self.assertEqual(self.mem.read_text('utf8'), orig)
+        self.runm('reject', proposal_id=ok_p['proposal']['id'])
+
+        # 4. Valid accounting via merged_items (from -> into) + already-archived line + exact dup removal
+        # Seed an already-archived line into archive-2027-01.md
+        mem_dir = self.home / 'memory'
+        mem_dir.mkdir(exist_ok=True)
+        (mem_dir / 'archive-2027-01.md').write_text('# 归档\n' + self.stale_lines[2] + '\n', 'utf8')
+        # Add an exact duplicate line to MEMORY.md so dedup is exercised too
+        dup_line = '- 2026-12-30 重复备忘条目测试去重能力'
+        self.mem.write_text(orig + dup_line + '\n' + dup_line + '\n', 'utf8')
+        b2 = self.runm('begin', manual=True)
+        cur = self.mem.read_text('utf8')
+        merged_target = '- 合并归总：旧版脚本排障与链接预览问题均已修完。'
+        # Remove stale_lines[0] (via archived_items), stale_lines[1] (via merged_items),
+        # stale_lines[2] (already in archive-2027-01.md), and one copy of dup_line (exact dup)
+        new_c = (cur.replace(self.stale_lines[0] + '\n', '')
+                    .replace(self.stale_lines[1] + '\n', merged_target + '\n')
+                    .replace(self.stale_lines[2] + '\n', '')
+                    .replace(dup_line + '\n' + dup_line + '\n', dup_line + '\n'))
+        p_ok = self.runm('propose', ticket=b2['ticket'], summary='归档并合并去重',
+                         new_content=new_c,
+                         archived_items=[dict(topic='旧排障', lines=[self.stale_lines[0]])],
+                         merged_items=[{'from': self.stale_lines[1], 'into': merged_target}],
+                         manual=True)
+        self.assertEqual(p_ok['status'], 'proposed')
+        ap = self.runm('apply', proposal_id=p_ok['proposal']['id'], reviewed=True)
+        self.assertEqual(ap['status'], 'verified')
+        self.assertIn(merged_target, self.mem.read_text('utf8'))
+
+        # 5. GPT #4: Friday crashed/abandoned growth session must NOT block Sunday memory begin!
+        self.clock = int(dt.datetime(2027, 1, 15, 3, 20, tzinfo=m.TZ_CST).timestamp())  # Friday
+        g.run(self.home, 'enable', {'require_review': True}, self.clock)
+        gb = g.run(self.home, 'begin', {}, self.clock)
+        self.assertEqual(gb['status'], 'ready')
+        # Simulate crash: do NOT submit growth record! Advance to Sunday 04:30 CST
+        self.clock = int(dt.datetime(2027, 1, 17, 4, 30, tzinfo=m.TZ_CST).timestamp())  # Sunday
+        # Clear 5-day memory cooldown from test step 4 above
+        st_data2 = json.loads(st_file.read_text('utf8'))
+        st_data2['last_tidy'] = -10 * m.DAY
+        st_file.write_text(json.dumps(st_data2, ensure_ascii=False), 'utf8')
+        self.assertEqual(self.runm('begin')['status'], 'ready')
+
+        # Same-day ACTIVE growth session (within 900s) STILL defers!
+        gfile = self.base / 'growth' / 'state.json'
+        gstate = json.loads(gfile.read_text('utf8'))
+        sun_day = int((self.clock + 8 * 3600) // m.DAY)
+        gstate['session'] = dict(token='live', started=self.clock - 60, day=sun_day)
+        gfile.write_text(json.dumps(gstate), 'utf8')
+        self.assertEqual(self.runm('begin')['status'], 'defer_growth_day')
+        # Same-day EXPIRED (>900s) session without last_review does NOT defer!
+        gstate['session'] = dict(token='old', started=self.clock - 1200, day=sun_day)
+        gfile.write_text(json.dumps(gstate), 'utf8')
+        self.assertEqual(self.runm('begin')['status'], 'ready')
+        # Same-day COMPLETED review (last_review == day) STILL defers!
+        gstate['last_review'] = sun_day
+        gfile.write_text(json.dumps(gstate), 'utf8')
+        self.assertEqual(self.runm('begin')['status'], 'defer_growth_day')
+        # Different bot's growth state does NOT defer!
+        gstate['bot'] = 99999
+        gfile.write_text(json.dumps(gstate), 'utf8')
+        self.assertEqual(self.runm('begin')['status'], 'ready')
+
+    def test_merged_guard_keep_escape_and_pure_dedup_pointer(self):
+        # 1. merged_items pointing 'into' an UNCHANGED existing line (# 长期记忆) MUST be rejected!
+        b = self.runm('begin', manual=True)
+        orig = self.mem.read_text('utf8')
+        bad_new = orig.replace(self.stale_lines[0] + '\n', '')
+        with self.assertRaisesRegex(m.Failure, 'invalid_merged_items'):
+            self.runm('propose', ticket=b['ticket'], summary='偷懒合并到旧标题',
+                      new_content=bad_new, archived_items=[],
+                      merged_items=[{'from': self.stale_lines[0], 'into': '# 长期记忆'}], manual=True)
+
+        # 2. Moving a keep-block line OUTSIDE <!-- keep:start -->...<!-- keep:end --> MUST be rejected!
+        escaped = orig.replace(
+            '<!-- keep:start -->\n- 关系锚点：共同的昵称与重要约定永远保留\n<!-- keep:end -->',
+            '<!-- keep:start -->\n<!-- keep:end -->\n- 关系锚点：共同的昵称与重要约定永远保留',
+        ).replace(self.stale_lines[0] + '\n', '')
+        with self.assertRaisesRegex(m.Failure, 'protected_line_removed'):
+            self.runm('propose', ticket=b['ticket'], summary='偷移受保护行',
+                      new_content=escaped,
+                      archived_items=[dict(topic='旧日志', lines=[self.stale_lines[0]])], manual=True)
+
+        # 3. Pure exact-duplicate dedup (no archived_items, no merged_items) + preserve_appended MUST NOT write bogus archive pointer!
+        dup_ln = '- 2026-12-31 一条重复出现的备忘录记录测试指针'
+        self.mem.write_text(orig + dup_ln + '\n' + dup_ln + '\n', 'utf8')
+        b2 = self.runm('begin', manual=True)
+        cur = self.mem.read_text('utf8')
+        deduped = cur.replace(dup_ln + '\n' + dup_ln + '\n', dup_ln + '\n')
+        p2 = self.runm('propose', ticket=b2['ticket'], summary='纯去重不写归档',
+                       new_content=deduped, archived_items=[], manual=True)
+        self.assertNotIn(m.POINTER_TAG, p2['proposal']['diff'])
+        # Simulate morning append before apply(preserve_appended=True)
+        self.mem.write_text(cur + '- 早上新追加的一行记录\n', 'utf8')
+        ap2 = self.runm('apply', proposal_id=p2['proposal']['id'], reviewed=True, preserve_appended=True)
+        self.assertEqual(ap2['status'], 'verified')
+        self.assertNotIn(m.POINTER_TAG, self.mem.read_text('utf8'))
+        self.assertFalse((self.home / 'memory' / 'archive-2027-01.md').exists())
+
+        # 4. Valid merged_items backs up 'from' line into archive-2027-01.md!
+        b3 = self.runm('begin', manual=True)
+        cur3 = self.mem.read_text('utf8')
+        merged_line = '- 2026-12 总结：旧版路径冲突与连接器排障均已解决。'
+        new3 = cur3.replace(self.stale_lines[0] + '\n', merged_line + '\n')
+        p3 = self.runm('propose', ticket=b3['ticket'], summary='合并并备份原文',
+                       new_content=new3, archived_items=[],
+                       merged_items=[{'from': self.stale_lines[0], 'into': merged_line}], manual=True)
+        ap3 = self.runm('apply', proposal_id=p3['proposal']['id'], reviewed=True)
+        self.assertEqual(ap3['status'], 'verified')
+        arch_text = (self.home / 'memory' / 'archive-2027-01.md').read_text('utf8')
+        self.assertIn('合并前原文备份', arch_text)
+        self.assertIn(self.stale_lines[0], arch_text)
 
 
 if __name__ == '__main__':
